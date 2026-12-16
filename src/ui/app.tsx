@@ -403,6 +403,17 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
   const width = ([[1000, ' w-m'], [780, ' w-s'], [540, ' w-xs']] as const).map(([w, name]) => (size.w && size.w < w ? name : '')).join('')
   const broken = phase === 'broken'
   const locked = noProject || phase !== 'ready' || readOnly || !db.projects.length
+  /** 还在载入时先记下，载入完立刻打开 */
+  const wanted = useRef(false)
+  const create = () => {
+    if (!locked) openModal({ type: 'new' })
+    else wanted.current = phase === 'loading' || phase === 'slow'
+  }
+  useEffect(() => {
+    if (phase === 'loading' || phase === 'slow') return
+    if (wanted.current && !locked) openModal({ type: 'new' })
+    wanted.current = false
+  }, [phase])
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (surfaceOpen() || /INPUT|TEXTAREA/.test(document.activeElement?.tagName ?? '') || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return
@@ -563,7 +574,7 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
           <button class="ib" data-k="more" aria-label="更多" aria-haspopup="menu" title="更多" onClick={(e) => setPop({ type: 'more', anchor: rectOf(e) })}>
             <Icon n="ellipsis" />
           </button>
-          <button class="btn primary" disabled={locked && phase !== 'loading'} onClick={() => !locked && openModal({ type: 'new' })}>
+          <button class="btn primary" disabled={locked && phase !== 'loading' && phase !== 'slow'} onClick={create}>
             <Icon n="plus" s />
             新建任务
           </button>
