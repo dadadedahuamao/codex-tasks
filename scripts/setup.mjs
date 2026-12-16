@@ -27,5 +27,5 @@ if (process.argv.includes('--remove')) {
   process.exit(ok ? 0 : 1)
 }
 const ok = run('marketplace', 'add', root) && run('add', 'codex-tasks@codex-tasks')
-console.log(ok ? '\n安装完成。重启 Codex 后打开「任务看板」。' : '\n安装没有完成，请查看上面的提示。')
+console.log(ok ? '\n安装完成。重启 Codex，在侧栏的「更多」里打开「任务看板」。' : '\n安装没有完成，请查看上面的提示。')
 process.exit(ok ? 0 : 1)
