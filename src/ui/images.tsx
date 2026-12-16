@@ -10,8 +10,8 @@ export const PIC_MAX = { desc: 9, check: 4 }
 const MAX_SIDE = 2000
 const MAX_BYTES = 1e6
 const THUMB_SIDE = 240
-/** 单条请求上限 64 KB，留出其他字段的位置 */
-const PART = 58e3
+/** 分段上传，避免单次请求过大 */
+const PART = 256e3
 
 let api: Api
 export const bindImages = (a: Api) => (api = a)

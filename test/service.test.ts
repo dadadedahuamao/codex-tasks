@@ -1,0 +1,271 @@
+import assert from 'node:assert/strict'
+import { existsSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import { test } from 'node:test'
+import { DAY } from '../src/shared/util.ts'
+import { git, memory, setup, until, wait } from './helpers.ts'
+
+test('读取项目、目录和模型', async () => {
+  const { s, world } = await setup()
+  assert.deepEqual(s.projects.map((p) => [p.name, p.git]), [['商城前端', true]])
+  assert.deepEqual(s.workspaces.map((w) => [w.branch, w.path]), [['main', world.root]])
+  assert.equal(s.codex.model, 'm-fast')
+  assert.deepEqual(s.codex.models[0]!.efforts, ['low', 'high'])
+})
+
+test('没有登录时说明原因，不能执行', async () => {
+  const a = await setup()
+  a.world.account = null
+  await a.s.refresh(true)
+  await until(() => !a.s.codex.ready)
+  const r = await a.s.save(a.input({ run: true }))
+  assert.match(r.error!, /登录/)
+  assert.equal(r.task.status, 'todo')
+})
+
+test('执行到完成：说明、权限、动态、对话和文件变更', async () => {
+  const { s, go, sent, world } = await setup()
+  const t = await go('第二页重复', { model: 'm-deep', effort: 'high', access: 'auto', accept: [{ text: '不重复', done: false }] })
+  assert.equal(t.status, 'running')
+  writeFileSync(path.join(world.root, 'src/a.ts'), 'a\nb\n')
+  await until(() => t.status === 'pending')
+  assert.equal(t.reason, 'review')
+  assert.equal(t.run!.ask, '已经改好，测试通过。')
+  const start = sent('thread/start')[0]
+  assert.deepEqual([start.cwd, start.model, start.sandbox, start.approvalPolicy, start.approvalsReviewer, start.projectId], [world.root, 'm-deep', 'workspace-write', 'on-request', 'auto_review', 'p1'])
+  const turn = sent('turn/start')[0]
+  assert.equal(turn.effort, 'high')
+  assert.match(turn.input[0].text, /修复分页[\s\S]*第二页重复[\s\S]*1\. 不重复[\s\S]*「任务已完成」/)
+  assert.equal(sent('thread/name/set')[0].name, 'T-001 修复分页')
+  assert.deepEqual(t.run!.feed.map((f) => f.text), ['本轮执行结束', '修改文件', '读取文件', '启动 Codex'])
+  assert.equal(t.run!.feed[1]!.detail, 'src/a.ts')
+  assert.deepEqual(t.run!.messages!.map((m) => m.role), ['tool', 'tool', 'agent'])
+  await until(() => t.run!.files.length)
+  assert.deepEqual(t.run!.files, [{ path: 'src/a.ts', add: 1, del: 0 }])
+  assert.equal(world.owner.size, 0, '结束后释放会话')
+  assert.equal(s.running, 0)
+})
+
+test('停下来的几种含义', async () => {
+  const { go } = await setup()
+  for (const [desc, reason, ask] of [
+    ['还要确认', 'question', /是否按这个方案继续/], ['只做一半', 'paused', /第一步/], ['立刻失败', 'failed', /换一个模型/], ['额度用完', 'failed', /额度已经用完/]
+  ] as const) {
+    const t = await go(desc)
+    await until(() => t.status === 'pending')
+    assert.equal(t.reason, reason, desc)
+    assert.match(t.run!.ask!, ask)
+  }
+})
+
+test('授权：展示命令，允许后继续，重复答复会被拒绝', async () => {
+  const { s, go, world } = await setup()
+  const t = await go('需要授权')
+  await until(() => t.run!.request)
+  const q = t.run!.request!
+  assert.deepEqual([t.status, t.reason, q.kind, q.what, q.session, q.why], ['pending', 'permission', 'command', 'pnpm add lru-cache', true, '需要联网安装依赖'])
+  assert.throws(() => s.decide(t.id, 'other', 'allow'), /已经处理/)
+  await assert.rejects(s.reply(t.id, 'x'), /请先处理/)
+  s.decide(t.id, q.id, 'session')
+  assert.equal(t.status, 'running')
+  assert.throws(() => s.decide(t.id, q.id, 'allow'), /已经处理/)
+  await until(() => t.reason === 'review')
+  assert.equal(world.threads.get(t.run!.thread).turns[0].decision, 'acceptForSession')
+})
+
+test('拒绝授权：不支持单独拒绝时结束这一轮', async () => {
+  const { s, go } = await setup()
+  const t = await go('需要授权')
+  await until(() => t.run!.request)
+  s.decide(t.id, t.run!.request!.id, 'deny')
+  await until(() => t.reason === 'stopped')
+})
+
+test('回答 Codex 的提问', async () => {
+  const { s, go, world } = await setup()
+  const t = await go('需要回答')
+  await until(() => t.run!.request)
+  assert.equal(t.reason, 'question')
+  assert.deepEqual(t.run!.request!.questions![0]!.options, [{ name: 'PostgreSQL', note: undefined }, { name: 'MySQL', note: '已有实例' }])
+  s.answer(t.id, t.run!.request!.id, { db: 'MySQL' })
+  await until(() => t.reason === 'review')
+  assert.deepEqual(world.threads.get(t.run!.thread).turns[0].answers, { db: { answers: ['MySQL'] } })
+})
+
+test('执行中补充要求、停止、继续，没有送达的要求会补发', async () => {
+  const { s, go, sent, world } = await setup()
+  const t = await go('慢慢做')
+  await until(() => /step/.test(t.run!.now))
+  await s.reply(t.id, '改用新接口')
+  assert.equal(t.status, 'running')
+  assert.equal(sent('turn/steer')[0].expectedTurnId, t.run!.turn)
+  await s.stop(t.id)
+  assert.deepEqual([t.status, t.reason, s.running], ['pending', 'stopped', 0])
+  assert.equal(world.owner.size, 0)
+  await s.reply(t.id, '继续')
+  assert.equal(t.status, 'running')
+  assert.equal(sent('turn/start')[1].input[0].text, '改用新接口\n\n继续')
+  await until(() => t.reason === 'review')
+  assert.deepEqual(t.run!.messages!.filter((m) => m.role === 'user').map((m) => m.text), ['改用新接口', '继续'])
+})
+
+test('已完成的任务可以接着补充要求', async () => {
+  const { s, go } = await setup()
+  const t = await go('x')
+  await until(() => t.status === 'pending')
+  s.accept(t.id)
+  assert.equal(t.status, 'done')
+  await s.reply(t.id, '再改一处')
+  assert.deepEqual([t.status, t.doneAt], ['running', undefined])
+  await until(() => t.reason === 'review')
+})
+
+test('会话在 Codex 里打开时，回复放进它的队列', async () => {
+  const { s, go, world, Conn } = await setup()
+  const t = await go('x')
+  await until(() => t.status === 'pending')
+  const desk = new Conn(world)
+  await desk.call('thread/resume', { threadId: t.run!.thread })
+  await s.reply(t.id, '再改一处')
+  assert.deepEqual([t.status, t.run!.outside], ['running', true])
+  await until(async () => (await s.look(), t.status === 'pending'))
+  await until(() => t.reason === 'review')
+  assert.deepEqual(t.run!.messages!.filter((m) => m.role === 'user').map((m) => m.text), ['再改一处'])
+})
+
+test('排队的回复一直没有处理时提醒用户', async () => {
+  const { s, go, world, clock, Conn } = await setup()
+  const t = await go('x')
+  await until(() => t.status === 'pending')
+  await new Conn(world).call('thread/resume', { threadId: t.run!.thread })
+  world.deaf = true
+  await s.reply(t.id, '再改一处')
+  await s.look()
+  assert.equal(t.status, 'running')
+  clock.t += 61e3
+  await s.look()
+  assert.deepEqual([t.status, t.reason], ['pending', 'paused'])
+})
+
+test('发现在 Codex 会话里继续的工作', async () => {
+  const { s, go, world, Conn } = await setup()
+  const t = await go('x')
+  await until(() => t.status === 'pending')
+  s.accept(t.id)
+  await s.look()
+  assert.equal(t.status, 'done')
+  const desk = new Conn(world)
+  await desk.call('turn/start', { threadId: t.run!.thread, input: [{ type: 'text', text: '慢慢做' }] })
+  await wait(30)
+  await s.look()
+  assert.deepEqual([t.status, t.run!.outside], ['running', true])
+  await assert.rejects(s.stop(t.id), /Codex 的会话里/)
+  desk.play(world.threads.get(t.run!.thread), [{ type: 'text', text: '还要确认' }])
+  await until(() => world.threads.get(t.run!.thread).turns.at(-1).completedAt)
+  await s.look()
+  await until(() => t.status === 'pending')
+  assert.equal(t.reason, 'question')
+})
+
+test('Codex 意外退出', async () => {
+  const { go, world } = await setup()
+  const t = await go('慢慢做')
+  const conn = world.owner.get(t.run!.thread)
+  conn.end()
+  conn.crash('Codex 意外退出')
+  assert.deepEqual([t.status, t.reason], ['pending', 'lost'])
+})
+
+test('后台重启后核对中断的任务', async () => {
+  const a = await setup()
+  const t = await a.go('慢慢做')
+  await until(() => /step/.test(t.run!.now))
+  await a.s.dispose()
+  const b = await setup({ kv: memory(a.kv.data), world: a.world, dir: a.dir })
+  await until(() => b.task(t.id).status === 'pending')
+  assert.equal(b.task(t.id).reason, 'lost')
+  await b.s.reply(t.id, '继续')
+  await until(() => b.task(t.id).reason === 'review')
+})
+
+test('启动失败时留在未开始，并收回刚建的工作树', async () => {
+  const { s, input, world, dir } = await setup()
+  world.fail = { 'turn/start': 'boom' }
+  const r = await s.save(input({ run: true, worktree: true }))
+  assert.match(r.error!, /启动失败[\s\S]*boom/)
+  assert.deepEqual([r.task.status, r.task.run], ['todo', undefined])
+  assert.ok(!existsSync(path.join(dir, 'worktrees', path.basename(world.root), 't-001')))
+  assert.equal(s.running, 0)
+})
+
+test('在新工作树里执行，有改动时不删除', async () => {
+  const { s, go, world } = await setup()
+  const t = await go('x', { worktree: true })
+  const dir = t.run!.worktree!
+  assert.equal(t.run!.branch, 'codex/t-001')
+  assert.ok(existsSync(path.join(dir, 'src/a.ts')))
+  await until(() => t.status === 'pending')
+  writeFileSync(path.join(dir, 'new.ts'), '1\n')
+  await assert.rejects(s.tidy(t.id), /没提交的改动/)
+  git(dir, 'add', '.')
+  git(dir, 'commit', '-qm', 'y')
+  await s.tidy(t.id)
+  assert.ok(!existsSync(dir))
+  assert.equal(t.run!.worktree, undefined)
+  assert.match(git(world.root, 'branch'), /codex\/t-001/)
+  await s.refresh()
+  assert.equal(s.workspaces.length, 1)
+})
+
+test('定位文件不能超出项目', async () => {
+  const { s, go, world } = await setup()
+  const t = await go('x')
+  assert.equal(path.resolve(await s.locate(t.id, 'src/a.ts')), path.resolve(world.root, 'src/a.ts'))
+  await assert.rejects(s.locate(t.id, '../../x'), /不在项目里/)
+  await assert.rejects(s.locate(t.id, 'none'), /不存在/)
+})
+
+test('打开会话', async () => {
+  const { s, go, links } = await setup()
+  const t = await go('x')
+  assert.deepEqual(await s.open(t.id), { url: 'codex://threads/' + t.run!.thread })
+  assert.equal(links.length, 0)
+  await s.open(t.id, true)
+  assert.equal(links.length, 1)
+})
+
+test('编辑、删除执行中的任务和撤销', async () => {
+  const { s, go, input, posts, world } = await setup()
+  const t = await go('慢慢做')
+  const { task } = await s.save(input({ id: t.id, title: '新名称', workspaceId: 'other' }))
+  assert.deepEqual([task.title, task.workspaceId], ['新名称', world.root], '执行过的任务不换目录')
+  await s.delete(t.id)
+  assert.equal(world.owner.size, 0)
+  assert.deepEqual(posts.at(-1), ['removed', { id: t.id }])
+  const a = (await s.save(input())).task
+  const { undo } = s.accept(a.id)
+  assert.equal(s.undo(undo).task.status, 'todo')
+  assert.throws(() => s.undo(undo), /超过/)
+})
+
+test('自动归档和恢复', async () => {
+  const { s, input, clock, task } = await setup()
+  const a = (await s.save(input())).task
+  s.accept(a.id)
+  clock.t += 8 * DAY
+  s.sweep()
+  assert.ok(task(a.id).archivedAt)
+  s.restore(a.id)
+  s.sweep()
+  assert.ok(!task(a.id).archivedAt)
+})
+
+test('图片随说明一起发送，并按顺序编号', async () => {
+  const { s, go, sent } = await setup()
+  const put = (key: string) => s.images.put({ key, i: 0, n: 1, type: 'image/png', data: 'data:image/webp;base64,AA==\n' + Buffer.from('x').toString('base64') }) as Promise<string>
+  const [a, b] = [await put('a'), await put('b')]
+  await go('x', { images: [a, 'bad'], accept: [{ text: '', done: false, images: [b] }] })
+  const { input } = sent('turn/start')[0]
+  assert.match(input[0].text, /任务图片：图片 1\n[\s\S]*1\. 与图片一致（见图片 2）/)
+  assert.deepEqual(input.slice(1).map((x: any) => [x.type, path.basename(x.path)]), [['localImage', a], ['localImage', b]])
+})

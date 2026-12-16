@@ -1,0 +1,1874 @@
+var __defProp = Object.defineProperty;
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
+
+// src/service/daemon.ts
+import { execFile as execFile2 } from "node:child_process";
+import { timingSafeEqual } from "node:crypto";
+import { appendFile, mkdir as mkdir4, rm as rm3, stat as stat5 } from "node:fs/promises";
+import { createServer } from "node:net";
+import path6 from "node:path";
+
+// src/shared/util.ts
+var DAY = 864e5;
+var code = (t) => "T-" + String(t.no).padStart(3, "0");
+var plain = (s2) => s2.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/^#+\s+/gm, "").replace(/\*\*|`/g, "");
+var findProjects = (list2, q) => {
+  const k = q.trim().toLowerCase();
+  const rank = (p) => {
+    const i = p.name.toLowerCase().indexOf(k);
+    return i === 0 ? 0 : i > 0 ? 1 : p.dir?.toLowerCase().includes(k) ? 2 : 3;
+  };
+  return [0, 1, 2].flatMap((n) => list2.filter((p) => rank(p) === n));
+};
+
+// src/service/service.ts
+import { stat as stat3 } from "node:fs/promises";
+import path4 from "node:path";
+
+// src/service/files.ts
+import { createHash, randomBytes } from "node:crypto";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+var codexHome = () => process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+var dataDir = () => process.env.CODEX_TASKS_HOME || path.join(codexHome(), "codex-tasks");
+var socketPath = (dir2) => {
+  const id = createHash("sha256").update(path.resolve(dir2).toLowerCase()).digest("hex").slice(0, 16);
+  return process.platform === "win32" ? `\\\\.\\pipe\\codex-tasks-${id}` : path.join(os.tmpdir(), `codex-tasks-${id}.sock`);
+};
+var pause = (ms) => new Promise((r) => setTimeout(r, ms));
+async function writeAtomic(file, text, mode) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  await writeFile(tmp, text, { mode });
+  for (let i = 0; ; i++)
+    try {
+      return await rename(tmp, file);
+    } catch (e) {
+      if (i >= 8 || !["EPERM", "EACCES", "EBUSY"].includes(e.code ?? "")) {
+        await rm(tmp, { force: true });
+        throw e;
+      }
+      await pause(20 << i);
+    }
+}
+function fileKV(dir2) {
+  const file = (key) => path.join(dir2, key.replace(/:/g, "~") + ".json");
+  return {
+    async get(key) {
+      const text = await readFile(file(key), "utf8").catch((e) => {
+        if (e.code === "ENOENT") return null;
+        throw e;
+      });
+      return text === null ? null : JSON.parse(text);
+    },
+    async set(key, value) {
+      await mkdir(dir2, { recursive: true });
+      await writeAtomic(file(key), JSON.stringify(value));
+    },
+    delete: (key) => rm(file(key), { force: true }),
+    keys: async () => (await readdir(dir2).catch(() => [])).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5).replace(/~/g, ":"))
+  };
+}
+async function secret(dir2) {
+  const file = path.join(dir2, "token");
+  const read = () => readFile(file, "utf8").then((s2) => s2.trim(), () => "");
+  const old = await read();
+  if (old) return old;
+  await mkdir(dir2, { recursive: true });
+  await writeFile(file, randomBytes(24).toString("hex"), { flag: "wx", mode: 384 }).catch(() => {
+  });
+  for (let i = 0; i < 20; i++) {
+    const s2 = await read();
+    if (s2.length === 48) return s2;
+    await pause(25);
+  }
+  throw new Error("无法读取任务看板的数据目录");
+}
+
+// src/service/git.ts
+var git_exports = {};
+__export(git_exports, {
+  addTree: () => addTree,
+  baselineOf: () => baselineOf,
+  changes: () => changes,
+  head: () => head,
+  removeTree: () => removeTree,
+  sinceBaseline: () => sinceBaseline,
+  top: () => top,
+  trees: () => trees
+});
+import { execFile } from "node:child_process";
+import { mkdir as mkdir2, readFile as readFile2, stat } from "node:fs/promises";
+import path2 from "node:path";
+var run = (cwd, args, timeout = 1e4) => new Promise(
+  (ok, no) => execFile(
+    "git",
+    ["-c", "core.quotepath=off", "-c", "core.longpaths=true", ...args],
+    { cwd, windowsHide: true, timeout, maxBuffer: 8 << 20, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } },
+    (e, out, err) => e ? no(new Error(err.trim() || e.message)) : ok(out)
+  )
+);
+var git = (cwd, ...args) => run(cwd, ["--no-optional-locks", ...args]);
+var MAX = 200;
+async function lineCount(file) {
+  try {
+    const s2 = await stat(file);
+    if (!s2.isFile() || s2.size > 1 << 20) return 0;
+    const t = await readFile2(file);
+    if (t.includes(0)) return 0;
+    let n = 0;
+    for (const b of t) if (b === 10) n++;
+    return t.length && t.at(-1) !== 10 ? n + 1 : n;
+  } catch {
+    return 0;
+  }
+}
+var top = (dir2) => git(dir2, "rev-parse", "--show-toplevel").then((s2) => s2.trim(), () => void 0);
+async function changes(root, base) {
+  try {
+    const dir2 = await top(root);
+    if (!dir2) return null;
+    const [num, extra] = await Promise.all([
+      base ? git(dir2, "diff", "--numstat", "-z", "--no-renames", base, "--") : Promise.resolve(""),
+      git(dir2, "ls-files", "--others", "--exclude-standard", "-z")
+    ]);
+    const out = [];
+    for (const rec of num.split("\0").filter(Boolean)) {
+      const [add, del, ...rest] = rec.split("	");
+      const p = rest.join("	");
+      if (p) out.push({ path: p, add: Number(add) || 0, del: Number(del) || 0 });
+    }
+    for (const p of extra.split("\0").filter(Boolean).slice(0, MAX)) out.push({ path: p, add: await lineCount(path2.join(dir2, p)), del: 0 });
+    return out;
+  } catch {
+    return null;
+  }
+}
+var head = (root) => git(root, "rev-parse", "--verify", "HEAD").then((s2) => s2.trim(), () => void 0);
+var sig = (f) => `${f.add}/${f.del}`;
+var baselineOf = (list2) => Object.fromEntries(list2.slice(0, MAX).map((f) => [f.path, sig(f)]));
+var sinceBaseline = (list2, baseline = {}) => list2.filter((f) => baseline[f.path] !== sig(f)).slice(0, MAX);
+async function trees(root) {
+  const out = await git(root, "worktree", "list", "--porcelain").catch(() => null);
+  if (out === null) return null;
+  return out.split(/\r?\n\r?\n/).filter((b) => b.startsWith("worktree ") && !/^(bare|prunable)/m.test(b)).map((b) => ({
+    path: path2.normalize(/^worktree (.+)$/m.exec(b)[1]),
+    branch: /^branch refs\/heads\/(.+)$/m.exec(b)?.[1] ?? /^HEAD (\w{7})/m.exec(b)?.[1] ?? ""
+  }));
+}
+async function addTree(root, dir2, branch) {
+  if (!await head(root)) throw new Error("仓库还没有任何提交，不能新建工作树");
+  await mkdir2(path2.dirname(dir2), { recursive: true });
+  const taken = async (n, p) => await stat(p).then(() => true, () => false) || await git(root, "show-ref", "--verify", "--quiet", "refs/heads/" + n).then(() => true, () => false);
+  for (let i = 1; i < 50; i++) {
+    const end = i > 1 ? "-" + i : "";
+    if (await taken(branch + end, dir2 + end)) continue;
+    await run(root, ["worktree", "add", "-b", branch + end, dir2 + end], 3e5);
+    return { path: dir2 + end, branch: branch + end };
+  }
+  throw new Error(`分支 ${branch} 已经存在`);
+}
+async function removeTree(dir2) {
+  const list2 = await trees(dir2);
+  if (!list2) throw new Error("工作树已经不存在");
+  await run(list2[0].path, ["worktree", "remove", dir2], 6e4);
+}
+
+// src/service/images.ts
+import { mkdir as mkdir3, readdir as readdir2, readFile as readFile3, rm as rm2, stat as stat2, writeFile as writeFile2 } from "node:fs/promises";
+import path3 from "node:path";
+var NAME = /^[a-z0-9]+-[a-z0-9]+\.(png|jpg|gif|webp)$/;
+var TYPE = { png: "image/png", jpg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
+var THUMB = /^data:image\/(webp|png|jpeg);base64,[A-Za-z0-9+/=]+$/;
+var MAX_PARTS = 80;
+var PART = 192 * 1024;
+var KEEP = 864e5;
+var invalid = (m) => Object.assign(new Error(m), { code: "invalid_params" });
+var Images = class _Images {
+  uploads = /* @__PURE__ */ new Map();
+  dir;
+  constructor(dir2) {
+    this.dir = dir2;
+  }
+  static valid = (id) => typeof id === "string" && NAME.test(id);
+  file(id) {
+    if (!_Images.valid(id)) throw invalid("图片编号不正确");
+    return path3.join(this.dir, id);
+  }
+  /** 单条请求有大小上限，图片分段上传。收到最后一段时返回编号 */
+  async put(p) {
+    const now = Date.now();
+    for (const [k, u2] of this.uploads) if (now - u2.at > 12e4) this.uploads.delete(k);
+    const ext = Object.keys(TYPE).find((k) => TYPE[k] === p.type);
+    if (!ext || !(p.n > 0 && p.n <= MAX_PARTS) || !(p.i >= 0 && p.i < p.n) || typeof p.data !== "string") throw invalid("不支持这种图片");
+    const u = this.uploads.get(p.key) ?? { at: now, parts: [] };
+    if (p.i !== u.parts.length) throw invalid("图片上传中断，请重新添加");
+    u.at = now;
+    u.parts.push(p.data);
+    this.uploads.set(p.key, u);
+    if (u.parts.length < p.n) return null;
+    this.uploads.delete(p.key);
+    const all = u.parts.join("");
+    const at = all.indexOf("\n");
+    const thumb = all.slice(0, Math.max(0, at));
+    if (!THUMB.test(thumb)) throw invalid("不支持这种图片");
+    const id = `${now.toString(36)}-${Math.random().toString(36).slice(2, 10) || "0"}.${ext}`;
+    await mkdir3(this.dir, { recursive: true });
+    await writeFile2(this.file(id), Buffer.from(all.slice(at + 1), "base64"));
+    await writeFile2(this.file(id) + ".thumb", thumb);
+    return id;
+  }
+  /** 文件已经丢失时返回空 */
+  thumb(id) {
+    return readFile3(this.file(id) + ".thumb", "utf8").catch(() => null);
+  }
+  async read(id, i) {
+    const b = await readFile3(this.file(id)).catch(() => null);
+    if (!b) return null;
+    return { n: Math.max(1, Math.ceil(b.length / PART)), type: TYPE[id.split(".")[1]], data: b.subarray(i * PART, (i + 1) * PART).toString("base64") };
+  }
+  /** 删除没有被引用的图片。only 只检查指定的几张，不看存放时间 */
+  async clean(used, only) {
+    const ids = only ?? (await readdir2(this.dir).catch(() => [])).filter(_Images.valid);
+    for (const id of ids) {
+      if (used.has(id)) continue;
+      const f = this.file(id);
+      if (!only) {
+        const at = (await stat2(f).catch(() => null))?.mtimeMs;
+        if (!at || Date.now() - at < KEEP) continue;
+      }
+      await rm2(f, { force: true });
+      await rm2(f + ".thumb", { force: true });
+    }
+  }
+};
+
+// src/service/text.ts
+var asksQuestion = (msg) => {
+  const last = msg.replace(/```[\s\S]*?(```|$)/g, "").trim().split(/\n\s*\n/).at(-1);
+  const s2 = last.replace(/`[^`]*`|\]\([^)]*\)|https?:\S+/g, "");
+  return /[?？]/.test(s2) || WAITING.test(s2);
+};
+var WAITING = /(请|等待?|麻烦|需要)(你|您|先)?[^。！!；;\n]{0,24}(确认|拍板|批准|答复|回复)|(确认|拍板|同意|批准|答复|回复)(无误|通过|我)?[^。！!；;，,\n]{0,6}(后|即可)[，,\s]*(我|再|就|会|将|立刻|立即|马上|即可|开始|继续)|please (confirm|approve)|let me know|once you (confirm|approve)|waiting for your/i;
+var DONE_MARK = "任务已完成";
+var isMark = (s2) => s2.replace(/[\s*_`#>「」【】[\]。.!！✅]/g, "") === DONE_MARK;
+function splitMark(s2) {
+  const lines2 = s2.trimEnd().split("\n");
+  const at = lines2.findLastIndex(isMark);
+  if (at < 0 || lines2.slice(at + 1).filter((x) => x.trim()).length > 2) return { text: s2, done: false };
+  return { text: lines2.filter((_, i) => i !== at).join("\n").trim(), done: true };
+}
+
+// src/service/items.ts
+var cut = (s2, n) => s2.length > n ? s2.slice(0, n - 1) + "…" : s2;
+var oneLine = (s2) => s2.replace(/\s+/g, " ").trim();
+var MAX_FEED = 60;
+function relative(file, root) {
+  const f = file.replace(/\\/g, "/");
+  const r = root.replace(/\\/g, "/").replace(/\/+$/, "") + "/";
+  return f.toLowerCase().startsWith(r.toLowerCase()) ? f.slice(r.length) : f;
+}
+function bare(command) {
+  const m = /^(?:"[^"]*[\\/]|\S*[\\/])?(?:powershell|pwsh|bash|zsh|sh|cmd)(?:\.exe)?"?\s+(?:-\w+\s+)*(?:-Command|-lc|-c|\/c)\s+([\s\S]+)$/i.exec(command.trim());
+  const s2 = (m?.[1] ?? command).trim();
+  if (!/^['"]/.test(s2)) return s2;
+  let out = "";
+  for (const [part, single, double] of s2.matchAll(/'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\S+|\s+/g)) {
+    if (/^\s/.test(part)) return s2;
+    out += single ?? double?.replace(/\\(["\\$`])/g, "$1") ?? part;
+  }
+  return out.trim() || s2;
+}
+var VERB = { read: "读取", search: "搜索", edit: "修改", run: "运行", web: "查阅" };
+var MERGED = { read: "个文件", search: "处内容", edit: "个文件" };
+function describe(item, root) {
+  let kind = "other";
+  let names = [];
+  let target = "";
+  if (item.type === "commandExecution") {
+    const acts = item.commandActions ?? [];
+    const all = (...types) => acts.length > 0 && acts.every((a) => types.includes(a.type));
+    if (all("read")) {
+      kind = "read";
+      names = acts.map((a) => relative(a.path || a.name || "", root)).filter(Boolean);
+    } else if (all("read", "search", "listFiles")) {
+      kind = "search";
+      names = acts.filter((a) => a.type !== "read").map((a) => a.query || relative(a.path ?? "", root) || "项目目录");
+    } else {
+      kind = "run";
+      target = bare(item.command ?? "");
+    }
+  } else if (item.type === "fileChange") {
+    kind = "edit";
+    names = (item.changes ?? []).map((c) => relative(c.path, root));
+  } else if (item.type === "webSearch") {
+    kind = "web";
+    target = item.query || item.action?.query || item.action?.queries?.[0] || item.action?.url || "";
+  } else if (item.type === "imageView") {
+    kind = "read";
+    names = [relative(item.path ?? "", root)];
+  } else if (item.type === "mcpToolCall") target = [item.server, item.tool].filter(Boolean).join(" ");
+  else if (item.type === "dynamicToolCall") target = item.tool ?? "";
+  else if (item.type === "imageGeneration") target = "图片生成";
+  else if (item.type === "collabAgentToolCall") target = "子任务";
+  else return void 0;
+  names = [...new Set(names)];
+  target = cut(oneLine(target || (names.length > 1 ? `${names[0]} 等 ${names.length} ${kind === "search" ? "处" : "个文件"}` : names[0] ?? "")), 160);
+  const verb = VERB[kind];
+  return { kind, target, names, now: verb ? `${verb} ${target || (kind === "web" ? "网页" : "文件")}` : `使用 ${target || "工具"}` };
+}
+function pushFeed(run2, item) {
+  run2.feed.unshift(item);
+  run2.feed.length = Math.min(run2.feed.length, MAX_FEED);
+}
+function addActivity(run2, a, at) {
+  run2.now = a.now;
+  const minute = Math.floor(at / 6e4);
+  const last = run2.calls.at(-1);
+  if (last && last[0] === minute) last[1]++;
+  else run2.calls.push([minute, 1]);
+  run2.calls = run2.calls.filter(([m]) => m > minute - 12);
+  const top2 = run2.feed[0];
+  const unit = MERGED[a.kind];
+  if (top2 && unit && top2.kind === a.kind && at - top2.at < 6e4) {
+    top2.names = [.../* @__PURE__ */ new Set([...top2.names ?? [], ...a.names])].slice(-50);
+    top2.at = at;
+    if (top2.names.length > 1) {
+      top2.text = `${VERB[a.kind]} ${top2.names.length} ${unit}`;
+      top2.detail = cut(top2.names.slice(-3).map((n) => n.split("/").at(-1)).join("、"), 160);
+    }
+    return;
+  }
+  const many = unit && a.names.length > 1;
+  const text = many ? `${VERB[a.kind]} ${a.names.length} ${unit}` : a.kind === "run" ? "运行命令" : a.kind === "web" ? "查阅网页" : a.kind === "other" ? a.now : `${VERB[a.kind]}${a.kind === "search" ? "内容" : "文件"}`;
+  pushFeed(run2, { at, kind: a.kind, text, detail: a.kind === "other" ? void 0 : a.target || void 0, names: a.names.length ? a.names : void 0 });
+}
+var ends = (s2) => s2.length > 4e3 ? s2.slice(0, 2500) + "\n\n…\n\n" + s2.slice(-1400) : s2;
+var UNIT = { read: ["读取", "个文件"], search: ["搜索", "次"], edit: ["修改", "次文件"], run: ["运行", "条命令"], web: ["查阅", "个网页"] };
+var steps = (kind, n) => UNIT[kind] ? `${UNIT[kind][0]} ${n} ${UNIT[kind][1]}` : `执行 ${n} 步操作`;
+var said = (content) => (content ?? []).map((c) => c.type === "text" ? c.text : "").join("\n").trim();
+function addMsg(list2, item, root = "") {
+  const push = (m) => {
+    list2.push(m);
+    let size2 = 0;
+    const from = list2.findLastIndex((x) => (size2 += x.text.length) > 3e4) + 1;
+    list2.splice(0, Math.max(from, list2.length - 60));
+    return true;
+  };
+  if (item.type === "userMessage") {
+    const text = said(item.content);
+    return !!text && push({ role: "user", text: cut(text, 4e3) });
+  }
+  if (item.type === "agentMessage" || item.type === "plan") {
+    const text = splitMark(item.text ?? "").text.trim();
+    return !!text && push({ role: "agent", text: ends(text) });
+  }
+  const kind = describe(item, root)?.kind;
+  if (!kind) return false;
+  const last = list2.at(-1);
+  if (last?.role === "tool" && last.kind === kind) {
+    last.n = (last.n ?? 1) + 1;
+    last.text = steps(kind, last.n);
+    return true;
+  }
+  return push({ role: "tool", kind, n: 1, text: steps(kind, 1) });
+}
+function toMessages(turns, root = "") {
+  const out = [];
+  let first = true;
+  for (const t of turns) {
+    for (const item of t.items ?? []) {
+      if (item.type === "userMessage" && first) first = false;
+      else addMsg(out, item, root);
+    }
+    if (t.status === "failed" && t.error) out.push({ role: "error", text: explain(t.error) });
+  }
+  return out;
+}
+var lastWords = (items) => (items ?? []).findLast((i) => i.type === "agentMessage" && i.text?.trim())?.text.trim() ?? "";
+var headline = (text) => cut(plain(splitMark(text).text).trim().split("\n")[0], 120);
+var fits = (schema) => schema?.type === "object" ? Object.entries(schema.properties ?? {}) : [];
+var choices = (p) => p.type === "boolean" ? [{ name: "是", value: true }, { name: "否", value: false }] : (p.oneOf ?? p.anyOf)?.map((o) => ({ name: String(o.title ?? o.const), value: o.const })) ?? p.enum?.map((v, i) => ({ name: String(p.enumNames?.[i] ?? v), value: v })) ?? [];
+var paths = (p) => [...new Set([...p?.write ?? [], ...p?.read ?? [], ...(p?.entries ?? []).map((e) => e.path?.path ?? e.path?.value ?? "")].filter((x) => typeof x === "string" && x))];
+function toRequest(method, p, id, root) {
+  const why = p.reason ? cut(String(p.reason).trim(), 600) : void 0;
+  if (method === "item/commandExecution/requestApproval") {
+    const has = (d) => !p.availableDecisions || p.availableDecisions.includes(d);
+    const net = p.networkApprovalContext;
+    return {
+      request: {
+        id,
+        kind: net && !p.command ? "access" : "command",
+        why,
+        session: has("acceptForSession"),
+        cwd: p.cwd ?? void 0,
+        what: cut(net && !p.command ? `访问 ${net.host}` : bare(p.command ?? ""), 2e3)
+      },
+      decide: (d) => ({ decision: d === "allow" ? "accept" : d === "session" ? "acceptForSession" : has("decline") ? "decline" : "cancel" })
+    };
+  }
+  if (method === "item/fileChange/requestApproval")
+    return {
+      request: { id, kind: "file", why, session: true, what: p.grantRoot ? cut(p.grantRoot, 500) : void 0 },
+      decide: (d) => ({ decision: d === "allow" ? "accept" : d === "session" ? "acceptForSession" : "decline" })
+    };
+  if (method === "item/permissions/requestApproval") {
+    const files = paths(p.permissions?.fileSystem).map((f) => relative(f, root));
+    const what = [p.permissions?.network?.enabled ? "访问网络" : "", files.length ? "读写 " + files.join("、") : ""].filter(Boolean).join("；");
+    return {
+      request: { id, kind: "access", why, session: true, cwd: p.cwd ?? void 0, what: cut(what || "更多权限", 1e3) },
+      decide: (d) => ({
+        scope: d === "session" ? "session" : "turn",
+        permissions: d === "deny" ? {} : Object.fromEntries(Object.entries(p.permissions ?? {}).filter(([, v]) => v))
+      })
+    };
+  }
+  if (method === "item/tool/requestUserInput") {
+    const questions = (p.questions ?? []).map((q) => ({
+      id: q.id,
+      title: q.header ?? "",
+      text: q.question ?? "",
+      options: (q.options ?? []).map((o) => ({ name: o.label, note: o.description || void 0 }))
+    }));
+    return {
+      request: { id, kind: "question", questions },
+      answer: (a) => ({ answers: Object.fromEntries(questions.map((q) => [q.id, { answers: [a[q.id] ?? ""] }])) })
+    };
+  }
+  if (method === "mcpServer/elicitation/request") {
+    const from = p.serverName ? `来自 ${p.serverName}` : void 0;
+    const fields = fits(p.requestedSchema);
+    if (fields.length && /form/i.test(p.mode))
+      return {
+        request: {
+          id,
+          kind: "question",
+          why: cut(String(p.message ?? ""), 600) || from,
+          questions: fields.map(([key, f]) => ({ id: key, title: f.title ?? key, text: f.description ?? f.title ?? key, options: choices(f).map((o) => ({ name: o.name })) }))
+        },
+        answer: (a) => ({
+          action: "accept",
+          _meta: null,
+          content: Object.fromEntries(
+            fields.flatMap(([key, f]) => {
+              const v = a[key]?.trim();
+              if (!v) return [];
+              const hit = choices(f).find((o) => o.name === v);
+              return [[key, hit ? hit.value : /number|integer/.test(f.type) ? Number(v) : f.type === "array" ? [v] : v]];
+            })
+          )
+        }),
+        decide: () => ({ action: "decline", content: null, _meta: null })
+      };
+    return {
+      request: { id, kind: "other", why: from, what: cut([p.message ?? p.title ?? "请求确认", p.url].filter(Boolean).join("\n"), 1e3) },
+      decide: (d) => ({ action: d === "deny" ? "decline" : "accept", content: d === "deny" ? null : {}, _meta: null })
+    };
+  }
+  return void 0;
+}
+function askText(r) {
+  const what = cut(oneLine(r.what ?? ""), 300);
+  if (r.kind === "command") return `想运行 ${what}`;
+  if (r.kind === "file") return what ? `想修改 ${what} 里的文件` : "想修改项目目录之外的文件";
+  if (r.kind === "access") return `想要${what.startsWith("访问") || what.startsWith("读写") ? "" : "获得"}${what}`;
+  if (r.kind === "question") return r.questions?.map((q) => q.text).filter(Boolean).join("\n") || r.why || "有问题需要你回答";
+  return what || "有一项请求需要你确认";
+}
+var WHY = {
+  usageLimitExceeded: "当前账号的额度已经用完，恢复后可以继续会话。",
+  sessionBudgetExceeded: "这次会话的额度已经用完。",
+  rateLimitExceeded: "请求过于频繁，请稍后继续会话。",
+  serverOverloaded: "服务繁忙，请稍后继续会话。",
+  internalServerError: "服务出现异常，请稍后继续会话。",
+  modelNotFound: "当前账号用不了这个模型，请编辑任务换一个模型，再重新执行。",
+  contextWindowExceeded: "会话内容太长，超出了模型能处理的范围，请重新执行。",
+  unauthorized: "登录已经失效，请在 Codex 里重新登录。",
+  sandboxError: "Codex 的沙盒没有启动成功。",
+  httpConnectionFailed: "连接不上服务，请检查网络后继续会话。",
+  responseStreamConnectionFailed: "连接不上服务，请检查网络后继续会话。",
+  responseStreamDisconnected: "连接中断，请检查网络后继续会话。"
+};
+function explain(e) {
+  const info = e?.codexErrorInfo;
+  const key = typeof info === "string" ? info : info && typeof info === "object" ? Object.keys(info)[0] : "";
+  let raw = String(e?.message ?? "").trim();
+  try {
+    raw = JSON.parse(raw).detail ?? JSON.parse(raw).error?.message ?? raw;
+  } catch {
+  }
+  raw = cut(String(raw), 400);
+  const why = WHY[key] ?? (/model\b.*(?:not supported|not found|does not exist|no access|not have access)/i.test(raw) ? WHY.modelNotFound : "");
+  return [why, raw].filter(Boolean).join("\n") || "Codex 没有说明失败原因。";
+}
+
+// src/service/service.ts
+var UserError = class extends Error {
+  code;
+  constructor(message, code2 = "action_failed") {
+    super(message);
+    this.code = code2;
+  }
+};
+var UNDO_FOR = 3e4;
+var CODEX_FOR = 5 * 6e4;
+var FILES_FOR = 8e3;
+var READER_FOR = 12e4;
+var QUEUE_WAIT = 6e4;
+var OUTSIDE_WAIT = 30 * 6e4;
+var POLICY = {
+  ask: { sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "user" },
+  auto: { sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "auto_review" },
+  full: { sandbox: "danger-full-access", approvalPolicy: "never", approvalsReviewer: "user" }
+};
+var PRIORITY = ["urgent", "high", "normal", "low"];
+var textOf = (e) => String(e?.message ?? e);
+var norm = (p) => process.platform === "win32" ? path4.resolve(p).toLowerCase() : path4.resolve(p);
+var within = (p, root) => norm(p) === norm(root) || norm(p).startsWith(norm(root) + path4.sep);
+var occupied = (e) => /active writer|already (?:has|being)|locked|in use|another process/i.test(textOf(e));
+var Service = class {
+  projects = [];
+  workspaces = [];
+  codex = { ready: true, models: [] };
+  images;
+  /** 视图、筛选和未提交的表单，关闭看板后再打开时还原 */
+  ui = null;
+  d;
+  now;
+  git;
+  pace;
+  lives = /* @__PURE__ */ new Map();
+  busy = /* @__PURE__ */ new Set();
+  posting = /* @__PURE__ */ new Map();
+  filing = /* @__PURE__ */ new Map();
+  undos = /* @__PURE__ */ new Map();
+  metaJson = "";
+  refreshing;
+  codexAt = 0;
+  /** 只用于查询的连接，不占用任何会话 */
+  reader;
+  readAt = 0;
+  resting;
+  /** 会话最近一次的更新时间，没有变化就不必再读 */
+  seen = /* @__PURE__ */ new Map();
+  active = /* @__PURE__ */ new Map();
+  looking = false;
+  constructor(d) {
+    this.d = d;
+    this.now = d.now ?? Date.now;
+    this.git = d.git ?? git_exports;
+    this.pace = d.pace ?? 1;
+    this.images = new Images(path4.join(d.dir, "images"));
+  }
+  get store() {
+    return this.d.store;
+  }
+  log(m) {
+    this.d.log?.(m);
+  }
+  get treeRoot() {
+    return path4.join(this.d.dir, "worktrees");
+  }
+  /** 正在执行或正在处理的数量。不为零时后台不能退出 */
+  get running() {
+    return this.lives.size + this.busy.size;
+  }
+  async init() {
+    await this.store.load();
+    this.sweep();
+    for (const t of this.store.tasks.values())
+      if (!t.archivedAt && t.run && !t.run.outside && (t.status === "running" || t.run.request)) void this.recover(t);
+  }
+  async dispose() {
+    clearTimeout(this.resting);
+    for (const x of [...this.posting.values(), ...this.filing.values()]) clearTimeout(x);
+    await Promise.all([...[...this.lives.values()].map((l) => l.link.close()), this.reader?.then((l) => l.close(), () => {
+    })]);
+    await this.store.flush();
+  }
+  /* ---------- 项目、目录与模型 ---------- */
+  read(method, params = {}, timeout) {
+    this.readAt = this.now();
+    if (!this.reader) {
+      const p = this.d.connect();
+      this.reader = p;
+      const drop = () => void (this.reader === p && (this.reader = void 0));
+      p.then((l) => l.lost(drop), drop);
+      this.rest();
+    }
+    return this.reader.then((l) => l.call(method, params, timeout));
+  }
+  rest() {
+    clearTimeout(this.resting);
+    this.resting = setTimeout(() => {
+      if (this.now() - this.readAt < READER_FOR) return this.rest();
+      const p = this.reader;
+      this.reader = void 0;
+      void p?.then((l) => l.close(), () => {
+      });
+    }, READER_FOR / 2);
+    this.resting.unref?.();
+  }
+  async pages(method) {
+    const out = [];
+    let cursor = null;
+    do {
+      const r = await this.read(method, { limit: 100, cursor });
+      out.push(...r.data);
+      cursor = r.nextCursor;
+    } while (cursor && out.length < 1e3);
+    return out;
+  }
+  /** force 时重新读取模型和登录状态 */
+  refresh(force = false) {
+    if (force) this.codexAt = 0;
+    this.refreshing ??= this.load().finally(() => this.refreshing = void 0);
+    return this.refreshing;
+  }
+  async load() {
+    const stale = this.now() - this.codexAt > (this.codex.ready && this.codex.models.length ? CODEX_FOR : 1e4);
+    try {
+      await Promise.all([this.loadProjects(), stale && this.loadCodex()]);
+    } catch (e) {
+      this.log("读取 Codex 信息失败：" + textOf(e));
+      if (!this.projects.length) this.codex = { ...this.codex, ready: false, problem: textOf(e) };
+    }
+    this.postMeta();
+  }
+  postMeta() {
+    const json = JSON.stringify(this.meta());
+    if (json === this.metaJson) return;
+    this.metaJson = json;
+    this.d.post("meta", this.meta());
+  }
+  async loadProjects() {
+    const own = [this.treeRoot, path4.join(codexHome(), "worktrees")];
+    const found = await Promise.all(
+      (await this.pages("project/list")).map(async (p) => {
+        const list2 = [];
+        let git2 = false;
+        const add = (dir2, branch) => {
+          if (!list2.some((w) => norm(w.path) === norm(dir2))) list2.push({ id: dir2, projectId: p.id, name: path4.basename(dir2) || dir2, branch, path: dir2 });
+        };
+        for (const { path: root } of p.roots ?? []) {
+          if (!root || !await stat3(root).then((s2) => s2.isDirectory(), () => false)) continue;
+          const trees2 = await this.git.trees(root);
+          if (!trees2) {
+            add(root, "");
+            continue;
+          }
+          git2 = true;
+          const here = trees2.find((x) => norm(x.path) === norm(root));
+          if (here) {
+            add(root, here.branch);
+            for (const x of trees2) if (!own.some((o) => within(x.path, o))) add(x.path, x.branch);
+          } else {
+            const top2 = await this.git.top(root);
+            add(root, top2 && trees2.find((x) => norm(x.path) === norm(top2))?.branch || "");
+          }
+        }
+        return list2.length ? { project: { id: p.id, name: p.name, git: git2, dir: path4.basename(list2[0].path) }, list: list2 } : null;
+      })
+    );
+    this.projects = found.flatMap((f) => f ? [f.project] : []);
+    this.workspaces = found.flatMap((f) => f?.list ?? []);
+  }
+  async loadCodex() {
+    this.codexAt = this.now();
+    const [models, conf] = await Promise.all([this.pages("model/list"), this.read("config/read").then((r) => r.config ?? {}, () => ({}))]);
+    this.codex = {
+      ready: this.codex.ready || !this.codex.models.length,
+      problem: this.codex.models.length ? this.codex.problem : void 0,
+      models: models.filter((m) => !m.hidden).map((m) => ({ id: m.model ?? m.id, name: m.displayName || m.id, note: m.description || void 0, efforts: (m.supportedReasoningEfforts ?? []).map((e) => e.reasoningEffort), effort: m.defaultReasoningEffort })),
+      model: conf.model ?? void 0,
+      effort: conf.model_reasoning_effort ?? void 0
+    };
+    void this.read("account/read", {}, 2e4).then(
+      (a) => {
+        const out = a.requiresOpenaiAuth && !a.account;
+        this.codex = { ...this.codex, ready: !out, problem: out ? "还没有登录 Codex。请先在 Codex 里登录，再回来执行任务。" : void 0 };
+        this.postMeta();
+      },
+      () => {
+      }
+    );
+  }
+  meta() {
+    return { projects: this.projects, workspaces: this.workspaces, codex: this.codex, settings: this.store.settings };
+  }
+  async snapshot() {
+    const wait = this.refresh();
+    await (this.metaJson ? Promise.race([wait, new Promise((r) => setTimeout(r, 400 * this.pace))]) : wait);
+    const tasks = [...this.store.tasks.values()];
+    const last = tasks.reduce((a, b) => a && a.no > b.no ? a : b, void 0);
+    return {
+      ...this.meta(),
+      tasks: tasks.map((t) => this.view(t)),
+      prefer: last ? { workspaceId: last.workspaceId, model: last.model, effort: last.effort, access: last.access, worktree: last.worktree } : {},
+      ui: this.ui,
+      readOnly: this.store.readOnly
+    };
+  }
+  view(t) {
+    const { run: r, ...rest } = t;
+    if (!r) return rest;
+    const { startedAt, endedAt, now, calls, ask, request, thread, worktree, outside } = r;
+    return { ...rest, branch: r.branch, path: r.path, run: { startedAt, endedAt, now, calls, ask, request, thread, worktree, outside } };
+  }
+  detail(id) {
+    const r = this.need(id).run;
+    return { id, feed: (r?.feed ?? []).map(({ names: _, ...f }) => f), files: r?.files ?? [], messages: r?.messages ?? [], result: r?.result };
+  }
+  need(id) {
+    const t = this.store.tasks.get(id);
+    if (!t) throw new UserError("任务已经不存在", "invalid_params");
+    return t;
+  }
+  writable() {
+    if (this.store.readOnly) throw new UserError("任务数据由更新版本的插件创建，请先升级插件", "conflict");
+  }
+  /* ---------- 保存与推送 ---------- */
+  /** lazy 用于动态等高频变化：合并写入，也不改变更新时间 */
+  touch(t, lazy = false) {
+    if (this.store.tasks.get(t.id) !== t) return t;
+    if (!lazy) t.updatedAt = this.now();
+    this.store.put(t, lazy);
+    if (!this.posting.has(t.id))
+      this.posting.set(
+        t.id,
+        setTimeout(() => {
+          this.posting.delete(t.id);
+          const cur = this.store.tasks.get(t.id);
+          if (cur) this.d.post("task", this.view(cur));
+        }, 200 * this.pace)
+      );
+    return t;
+  }
+  /** 整理界面传来的内容，只保留有效的图片编号 */
+  pics(list2, max) {
+    const ids = Array.isArray(list2) ? [...new Set(list2.filter(Images.valid))].slice(0, max) : [];
+    return ids.length ? ids : void 0;
+  }
+  checks(list2) {
+    return (list2 ?? []).map((a) => ({ text: String(a?.text ?? "").trim().slice(0, 300), done: !!a?.done, images: this.pics(a?.images, 4) })).filter((a) => a.text || a.images).slice(0, 30).map((a) => ({ ...a, text: a.text || "与图片一致" }));
+  }
+  async save(v) {
+    this.writable();
+    const title = String(v.title ?? "").trim().slice(0, 120);
+    if (!title) throw new UserError("请填写任务名称", "invalid_params");
+    const old = v.id ? this.need(v.id) : void 0;
+    const common = {
+      title,
+      desc: String(v.desc ?? "").trim().slice(0, 2e4),
+      images: this.pics(v.images, 9),
+      accept: this.checks(v.accept),
+      priority: PRIORITY.includes(v.priority) ? v.priority : "normal",
+      model: v.model || void 0,
+      effort: v.effort || void 0,
+      access: Object.hasOwn(POLICY, v.access) ? v.access : "ask",
+      start: v.start || void 0,
+      due: v.due || void 0
+    };
+    if (old && old.status !== "todo") return { task: this.view(this.touch(Object.assign(old, common))) };
+    const at = () => this.workspaces.find((x) => x.id === v.workspaceId);
+    if (!at()) await this.refresh();
+    const w = at();
+    if (!w && old?.workspaceId !== v.workspaceId) throw new UserError("请选择一个可用的项目", "invalid_params");
+    const place = w ? { projectId: w.projectId, projectName: this.projects.find((p) => p.id === w.projectId)?.name ?? w.name, workspaceId: w.id, branch: w.branch, path: w.path } : {};
+    const extra = { ...common, ...place, worktree: !!v.worktree };
+    if (old) return { task: this.view(this.touch(Object.assign(old, extra))) };
+    const now = this.now();
+    const no = this.store.takeNo();
+    const t = { id: `t${no}-${now.toString(36)}`, no, status: "todo", createdAt: now, updatedAt: now, ...extra };
+    this.store.tasks.set(t.id, t);
+    this.touch(t);
+    if (!v.run) return { task: this.view(t) };
+    try {
+      return { task: await this.run(t.id, t.worktree ? "new" : "here") };
+    } catch (e) {
+      return { task: this.view(t), error: textOf(e) };
+    }
+  }
+  patch(id, p) {
+    this.writable();
+    const t = this.need(id);
+    const at = t.updatedAt;
+    if (p.priority && PRIORITY.includes(p.priority)) t.priority = p.priority;
+    if (p.accept) t.accept = this.checks(p.accept);
+    this.touch(t);
+    t.updatedAt = at;
+    return this.view(t);
+  }
+  /* ---------- 执行 ---------- */
+  async exclusive(id, fn) {
+    this.writable();
+    if (this.busy.has(id)) throw new UserError("上一步操作还没有完成，请稍候", "conflict");
+    this.busy.add(id);
+    try {
+      return await fn();
+    } finally {
+      this.busy.delete(id);
+    }
+  }
+  /** 交给 Codex 的任务说明。图片随消息一起发送，正文里按顺序编号 */
+  brief(t) {
+    const pics = [];
+    const label = (ids) => ids.map((id) => `图片 ${pics.push(id)}`).join("、");
+    const parts = [t.title];
+    if (t.desc) parts.push(t.desc);
+    if (t.images?.length) parts.push(`任务图片：${label(t.images)}`);
+    if (t.accept.length) parts.push("验收标准：\n" + t.accept.map((a, i) => `${i + 1}. ${a.text}${a.images?.length ? `（见${label(a.images)}）` : ""}`).join("\n"));
+    if (pics.length) parts.push(`随消息附上了 ${pics.length} 张图片，按上面的编号排列。它们是需求的一部分。`);
+    parts.push("完成后请用几句话说明改了什么、怎么验证的。如果需要我做决定，请直接提问并等待我的回复。");
+    parts.push(`只有全部要求都做完并验证过，才在回复的最后单独写一行「${DONE_MARK}」。只完成了其中一步，或者还要等我确认才能继续时，不要写这一行。`);
+    return { text: parts.join("\n\n"), pics };
+  }
+  input(text, pics = []) {
+    return [{ type: "text", text, text_elements: [] }, ...pics.map((id) => ({ type: "localImage", path: this.images.file(id) }))];
+  }
+  run(id, mode) {
+    return this.exclusive(id, async () => {
+      const t = this.need(id);
+      if (t.status === "running") throw new UserError("任务正在执行", "conflict");
+      if (t.run?.request) throw new UserError("Codex 正在等你答复，请先处理或停止", "conflict");
+      const at = () => this.workspaces.find((x) => x.id === t.workspaceId);
+      if (!at()) await this.refresh();
+      const w = at();
+      if (!w) throw new UserError(t.status === "todo" ? "项目目录已经不存在，请编辑任务重新选择" : "项目目录已经不存在，可以移回「未开始」后重新选择");
+      if (!this.codex.ready && this.codex.problem) throw new UserError(this.codex.problem);
+      let tree;
+      if (mode === "new") {
+        if (!this.projects.find((p) => p.id === w.projectId)?.git) throw new UserError("这个项目不是 Git 仓库，不能新建工作树");
+        const name = code(t).toLowerCase();
+        tree = await this.git.addTree(w.path, path4.join(this.treeRoot, path4.basename(w.path) || "project", name), "codex/" + name).catch((e) => {
+          throw new UserError("新建工作树失败：" + textOf(e));
+        });
+      }
+      const cwd = tree?.path ?? w.path;
+      const run2 = { branch: tree?.branch ?? w.branch, path: cwd, worktree: tree?.path, startedAt: this.now(), now: "正在启动 Codex", calls: [], feed: [], files: [], messages: [] };
+      let link;
+      try {
+        run2.base = await this.git.head(cwd);
+        if (!tree) run2.baseline = this.git.baselineOf(await this.git.changes(cwd, run2.base) ?? []);
+        link = await this.d.connect(cwd);
+        const { thread } = await link.call("thread/start", { cwd, model: t.model ?? null, projectId: w.projectId, serviceName: "codex-tasks", ...POLICY[t.access] });
+        run2.thread = thread.id;
+        await link.call("thread/name/set", { threadId: thread.id, name: cut(`${code(t)} ${t.title}`, 80) }).catch((e) => this.log("会话命名失败：" + textOf(e)));
+        pushFeed(run2, { at: run2.startedAt, kind: "start", text: "启动 Codex", detail: run2.branch || run2.path });
+        const { text, pics } = this.brief(t);
+        await this.begin(t, run2, link, this.input(text, pics));
+      } catch (e) {
+        await link?.close();
+        if (tree) await this.git.removeTree(tree.path).catch(() => {
+        });
+        throw new UserError("Codex 启动失败：" + explain({ message: textOf(e) }));
+      }
+      return this.view(this.touch(t));
+    });
+  }
+  /** 开始新的一轮，并把任务标记为进行中。没有开始成功时恢复原样 */
+  async begin(t, run2, link, input) {
+    const live = { link, run: run2, turn: "", items: [], queue: [], extra: [], over: false };
+    const before = { status: t.status, reason: t.reason, doneAt: t.doneAt, run: t.run };
+    const { endedAt, ask, outside, queued } = run2;
+    Object.assign(run2, { endedAt: void 0, ask: void 0, request: void 0, outside: void 0, queued: void 0 });
+    Object.assign(t, { status: "running", reason: void 0, doneAt: void 0, run: run2 });
+    this.lives.set(t.id, live);
+    link.listen((n) => this.hear(t, live, n));
+    link.lost((why) => {
+      if (live.over || !live.turn) return;
+      this.end(t, live);
+      this.pend(t, "lost", `${why}
+会话仍然保留，可以继续。`, { kind: "fail", text: "Codex 意外退出" });
+    });
+    try {
+      const { turn } = await link.call("turn/start", { threadId: run2.thread, input, model: t.model ?? null, effort: t.effort ?? null });
+      live.turn = run2.turn = turn.id;
+      if (run2.now.startsWith("正在")) run2.now = "正在思考";
+    } catch (e) {
+      if (live.over) return;
+      this.end(t, live);
+      Object.assign(run2, { endedAt, ask, outside, queued });
+      Object.assign(t, before);
+      throw e;
+    }
+  }
+  end(t, live) {
+    live.over = true;
+    live.run.request = void 0;
+    if (live.extra.length) live.run.unsent = live.extra;
+    if (this.lives.get(t.id) === live) this.lives.delete(t.id);
+    void live.link.close();
+  }
+  hear(t, live, n) {
+    if (live.over) return;
+    const r = live.run;
+    const p = n.params ?? {};
+    if (n.id !== void 0) return this.asked(t, live, n);
+    if (n.method === "item/started") {
+      const a = describe(p.item, r.path);
+      if (!a || a.kind === "web" && !a.target) return;
+      addActivity(r, a, this.now());
+      this.touch(t, true);
+    } else if (n.method === "item/completed") {
+      const { item } = p;
+      live.items.push(item);
+      if (item.type === "agentMessage" && item.text?.trim()) r.now = headline(item.text) || r.now;
+      if (item.type === "userMessage") live.extra = live.extra.filter((x) => !item.content?.some((c) => c.text === x));
+      if (item.type === "webSearch") {
+        const a = describe(item, r.path);
+        if (a?.target) addActivity(r, a, this.now());
+      }
+      if (item.type === "fileChange") this.note(r, item);
+      if (item.type === "fileChange" || item.type === "commandExecution") this.queueFiles(t);
+      if (item.type !== "userMessage" && addMsg(r.messages ??= [], item, r.path)) this.touch(t, true);
+    } else if (n.method === "serverRequest/resolved") {
+      if (live.asked?.rpc === p.requestId) this.next(t, live);
+      else live.queue = live.queue.filter((x) => x.rpc !== p.requestId);
+    } else if (n.method === "turn/completed" && (!live.turn || p.turn.id === live.turn)) {
+      live.turn = r.turn = p.turn.id;
+      this.end(t, live);
+      this.settle(t, p.turn, lastWords(live.items) || lastWords(p.turn.items));
+    }
+  }
+  /** 不是 Git 目录时，从会话里记录改过的文件 */
+  note(r, item) {
+    if (r.base) return;
+    for (const c of item.changes ?? []) {
+      const file = path4.isAbsolute(c.path) ? path4.relative(r.path, c.path).replace(/\\/g, "/") : c.path;
+      if (!r.files.some((f) => f.path === file)) r.files.push({ path: file, add: -1, del: -1 });
+    }
+  }
+  /** 一轮结束，决定是等确认、等验收还是失败 */
+  settle(t, turn, last) {
+    const r = t.run;
+    const { text, done } = splitMark(last);
+    if (text) r.result = text;
+    r.outside = void 0;
+    if (turn.status === "failed") {
+      const why = explain(turn.error);
+      (r.messages ??= []).push({ role: "error", text: why });
+      this.pend(t, "failed", why, { kind: "fail", text: "执行失败" });
+    } else if (turn.status === "interrupted") this.pend(t, "stopped", "执行被中断，会话仍然保留，可以继续。", { kind: "stop", text: "执行被中断" });
+    else if (!done && asksQuestion(text)) this.pend(t, "question", text, { kind: "ask", text: "等你确认" });
+    else if (!done && text && !r.reported) this.pend(t, "paused", text, { kind: "ask", text: "Codex 停下了，没有报告任务完成" });
+    else this.pend(t, "review", text || "本轮执行已结束，请检查结果。", { kind: "done", text: "本轮执行结束" });
+    if (done && turn.status === "completed") r.reported = true;
+    void this.collect(t);
+  }
+  pend(t, reason, ask, feed2) {
+    const r = t.run;
+    const now = this.now();
+    Object.assign(r, { ask, endedAt: now, queued: void 0 });
+    pushFeed(r, { at: now, ...feed2 });
+    Object.assign(t, { status: "pending", reason, doneAt: void 0 });
+    this.touch(t);
+  }
+  /* ---------- 请求与答复 ---------- */
+  asked(t, live, n) {
+    const a = toRequest(n.method, n.params ?? {}, `${n.params?.turnId ?? ""}:${n.id}`, live.run.path);
+    if (!a) return live.link.refuse(n.id);
+    const item = { ...a, rpc: n.id };
+    if (live.asked) live.queue.push(item);
+    else this.show(t, live, item);
+  }
+  show(t, live, item) {
+    live.asked = item;
+    live.run.request = item.request;
+    const q = item.request.kind === "question";
+    this.pend(t, q ? "question" : "permission", askText(item.request), { kind: "ask", text: q ? "提出问题" : "请求授权", detail: this.what(item) });
+  }
+  what = (a) => a.request.what ? cut(a.request.what.split("\n")[0], 160) : void 0;
+  /** 当前请求已经处理，显示下一个或继续执行 */
+  next(t, live) {
+    live.asked = void 0;
+    live.run.request = void 0;
+    const more = live.queue.shift();
+    if (more) return this.show(t, live, more);
+    Object.assign(live.run, { ask: void 0, endedAt: void 0, now: "正在思考" });
+    Object.assign(t, { status: "running", reason: void 0 });
+    this.touch(t);
+  }
+  pending(id, request) {
+    this.writable();
+    const t = this.need(id);
+    const live = this.lives.get(id);
+    if (!live?.asked || live.asked.request.id !== request) throw new UserError("这项请求已经处理过了", "conflict");
+    return { t, live, a: live.asked };
+  }
+  decide(id, request, decision) {
+    const { t, live, a } = this.pending(id, request);
+    const text = { allow: "你允许了一次", session: "你允许了这次会话里的同类操作", deny: "你拒绝了请求" }[decision];
+    if (!a.decide || !text) throw new UserError("这项请求需要填写内容", "invalid_params");
+    live.link.answer(a.rpc, a.decide(decision));
+    pushFeed(live.run, { at: this.now(), kind: "reply", text, detail: this.what(a) });
+    this.next(t, live);
+    return this.view(t);
+  }
+  answer(id, request, answers) {
+    const { t, live, a } = this.pending(id, request);
+    if (!a.answer) throw new UserError("这项请求不需要填写内容", "invalid_params");
+    live.link.answer(a.rpc, a.answer(Object.fromEntries(Object.entries(answers ?? {}).map(([k, v]) => [k, String(v).slice(0, 4e3)]))));
+    pushFeed(live.run, { at: this.now(), kind: "reply", text: "你回答了问题" });
+    this.next(t, live);
+    return this.view(t);
+  }
+  /** 让正在进行的一轮停下并关闭它的进程 */
+  async halt(t, live) {
+    live.over = true;
+    await live.link.call("turn/interrupt", { threadId: live.run.thread, turnId: live.turn }, 5e3).catch((e) => this.log("停止请求失败：" + textOf(e)));
+    await new Promise((r) => setTimeout(r, 300 * this.pace));
+    this.end(t, live);
+  }
+  stop(id) {
+    return this.exclusive(id, async () => {
+      const t = this.need(id);
+      const live = this.lives.get(id);
+      if (t.run?.outside) throw new UserError("这一轮在 Codex 的会话里进行，请打开会话停止");
+      if (live) await this.halt(t, live);
+      else if (t.status !== "running") throw new UserError("任务没有在执行", "conflict");
+      this.pend(t, "stopped", "执行已中断，会话仍然保留。请检查已经写入的改动，再决定继续会话、重新执行或标记完成。", { kind: "stop", text: "你停止了执行" });
+      void this.collect(t);
+      return this.view(t);
+    });
+  }
+  async reply(id, text) {
+    const msg = String(text ?? "").trim().slice(0, 1e4);
+    if (!msg) throw new UserError("请填写内容", "invalid_params");
+    return this.exclusive(id, async () => {
+      const t = this.need(id);
+      const r = t.run;
+      if (!r?.thread || t.status === "todo" || t.archivedAt) throw new UserError("任务当前不能回复", "conflict");
+      if (r.request) throw new UserError("请先处理上面的请求", "conflict");
+      const record = (what) => {
+        ;
+        (r.messages ??= []).push({ role: "user", text: cut(msg, 4e3) });
+        pushFeed(r, { at: this.now(), kind: "reply", text: what, detail: cut(msg, 160) });
+        return this.view(this.touch(t));
+      };
+      const live = this.lives.get(id);
+      if (live) {
+        const sent = await live.link.call("turn/steer", { threadId: r.thread, expectedTurnId: live.turn, input: this.input(msg) }).then(
+          () => true,
+          (e) => {
+            if (live.over) return false;
+            throw new UserError("发送失败：" + textOf(e));
+          }
+        );
+        if (sent) {
+          live.extra.push(msg);
+          return record("你补充了要求");
+        }
+      }
+      if (r.outside) return this.enqueue(t, msg, record);
+      const before = r.now;
+      let link;
+      try {
+        link = await this.d.connect(await stat3(r.path).then(() => r.path, () => void 0));
+        await link.call("thread/resume", { threadId: r.thread, excludeTurns: true, model: t.model ?? null, ...POLICY[t.access] });
+        r.now = "正在处理你的回复";
+        record("你回复了 Codex");
+        try {
+          await this.begin(t, r, link, this.input([...r.unsent ?? [], msg].join("\n\n")));
+          r.unsent = void 0;
+        } catch (e) {
+          r.messages.pop();
+          r.feed.shift();
+          throw e;
+        }
+        return this.view(this.touch(t));
+      } catch (e) {
+        await link?.close();
+        r.now = before;
+        this.touch(t);
+        if (occupied(e)) return this.enqueue(t, msg, record);
+        if (/no rollout found|not found|no such/i.test(textOf(e))) throw new UserError("原来的会话已经不在，请重新执行");
+        throw new UserError("发送失败：" + explain({ message: textOf(e) }));
+      }
+    });
+  }
+  /** 会话正在 Codex 里打开：把回复放进它的队列，由那边处理 */
+  async enqueue(t, msg, record) {
+    const r = t.run;
+    await this.read("thread/queue/add", { threadId: r.thread, clientUserMessageId: `codex-tasks-${this.now().toString(36)}`, input: this.input(msg) }).catch((e) => {
+      throw new UserError("发送失败：" + textOf(e));
+    });
+    if (t.status !== "running") {
+      Object.assign(r, { outside: true, queued: this.now(), endedAt: void 0, ask: void 0, now: "等 Codex 会话处理你的回复" });
+      Object.assign(t, { status: "running", reason: void 0, doneAt: void 0 });
+    }
+    return record("你回复了 Codex");
+  }
+  /* ---------- 在 Codex 里继续的会话 ---------- */
+  /** 后台重启后，核对中断时正在进行的任务 */
+  async recover(t) {
+    const r = t.run;
+    r.request = void 0;
+    const turn = r.thread && await this.latest(r.thread).catch(() => void 0);
+    if (t.run !== r || this.lives.has(t.id)) return;
+    if (turn && turn.id === r.turn && turn.completedAt) return this.finish(t, turn);
+    this.pend(t, "lost", "执行途中任务看板的后台退出了，Codex 没有做完。会话仍然保留，可以继续。", { kind: "fail", text: "执行中断" });
+    void this.collect(t);
+  }
+  async latest(thread) {
+    return (await this.read("thread/turns/list", { threadId: thread, limit: 1, sortDirection: "desc", itemsView: "full" })).data[0];
+  }
+  async talk(r) {
+    return toMessages((await this.read("thread/read", { threadId: r.thread, includeTurns: true })).thread.turns, r.path);
+  }
+  /** 定时检查：用户可能直接在 Codex 的会话窗口里继续了任务 */
+  async look() {
+    if (this.looking || this.store.readOnly) return;
+    const list2 = [...this.store.tasks.values()].filter((t) => t.run?.thread && !t.archivedAt && !this.lives.has(t.id) && !this.busy.has(t.id)).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 100);
+    if (!list2.length) return;
+    this.looking = true;
+    try {
+      const { data } = await this.read("thread/list", { includedThreadIds: list2.map((t) => t.run.thread), limit: 100 });
+      const at = new Map(data.map((x) => [x.id, x.updatedAt]));
+      for (const t of list2) {
+        const id = t.run?.thread;
+        const stamp = id && at.get(id);
+        if (!id || !stamp) continue;
+        const moved = this.seen.get(id) !== stamp;
+        if (moved) {
+          this.seen.set(id, stamp);
+          this.active.set(id, this.now());
+        }
+        if (moved || t.run.outside) await this.peek(t).catch((e) => this.log("读取会话失败：" + textOf(e)));
+      }
+    } catch (e) {
+      this.log("检查会话失败：" + textOf(e));
+    } finally {
+      this.looking = false;
+    }
+  }
+  async peek(t) {
+    const r = t.run;
+    const turn = await this.latest(r.thread);
+    if (t.run !== r || this.lives.has(t.id) || this.busy.has(t.id)) return;
+    const going = !!turn && !turn.completedAt && (turn.status === "inProgress" || turn.status === "interrupted");
+    if (!turn || turn.id === r.turn) {
+      if (!r.outside) return;
+      if (r.queued) {
+        if (this.now() - r.queued < QUEUE_WAIT) return;
+        r.outside = void 0;
+        return this.pend(t, "paused", "回复已经放进会话的队列，但 Codex 还没有处理。请打开会话查看。", { kind: "ask", text: "回复还没有处理" });
+      }
+      if (!going) return this.finish(t, turn);
+      if (this.now() - (this.active.get(r.thread) ?? this.now()) > OUTSIDE_WAIT) return this.finish(t, { ...turn, status: "interrupted" });
+      return this.follow(t);
+    }
+    r.turn = turn.id;
+    r.queued = void 0;
+    if (!going) return this.finish(t, turn);
+    if (t.status !== "running") pushFeed(r, { at: this.now(), kind: "reply", text: "你在 Codex 会话里继续了工作" });
+    Object.assign(r, { outside: true, endedAt: void 0, ask: void 0, now: "Codex 会话正在处理" });
+    Object.assign(t, { status: "running", reason: void 0, doneAt: void 0 });
+    this.touch(t);
+    await this.follow(t);
+  }
+  /** 同步会话里的新内容 */
+  async follow(t) {
+    const r = t.run;
+    const list2 = await this.talk(r);
+    if (t.run !== r || JSON.stringify(list2) === JSON.stringify(r.messages)) return;
+    r.messages = list2;
+    const last = list2.at(-1);
+    if (last && last.role !== "user") r.now = last.role === "agent" ? headline(last.text) : last.text;
+    this.queueFiles(t);
+    this.touch(t, true);
+  }
+  async finish(t, turn) {
+    const r = t.run;
+    const list2 = await this.talk(r).catch(() => r.messages ?? []);
+    if (t.run !== r || this.lives.has(t.id)) return;
+    r.messages = turn.status === "failed" && list2.at(-1)?.role === "error" ? list2.slice(0, -1) : list2;
+    this.settle(t, turn, lastWords(turn.items));
+  }
+  /** 返回会话链接。direct 为真时由系统打开 */
+  async open(id, direct = false) {
+    const r = this.need(id).run;
+    if (!r?.thread) throw new UserError("任务还没有会话");
+    const url = `codex://threads/${r.thread}`;
+    if (direct) await this.d.launch?.(url);
+    return { url };
+  }
+  async locate(id, file) {
+    const r = this.need(id).run;
+    if (!r) throw new UserError("任务还没有执行过");
+    const root = await this.git.top(r.path) ?? r.path;
+    const full = path4.resolve(root, String(file));
+    if (!within(full, root)) throw new UserError("文件不在项目里", "invalid_params");
+    if (!await stat3(full).catch(() => null)) throw new UserError("文件已经不存在");
+    return full;
+  }
+  /* ---------- 文件变更 ---------- */
+  queueFiles(t) {
+    if (this.filing.has(t.id)) return;
+    this.filing.set(
+      t.id,
+      setTimeout(() => {
+        this.filing.delete(t.id);
+        void this.collect(t);
+      }, FILES_FOR * this.pace)
+    );
+  }
+  async collect(t) {
+    const r = t.run;
+    if (!r?.base) return;
+    const list2 = await this.git.changes(r.path, r.base);
+    if (!list2 || t.run !== r) return;
+    const files = this.git.sinceBaseline(list2, r.baseline);
+    if (JSON.stringify(files) === JSON.stringify(r.files)) return;
+    r.files = files;
+    this.touch(t, true);
+  }
+  tidy(id) {
+    return this.exclusive(id, async () => {
+      const t = this.need(id);
+      const r = t.run;
+      if (!r?.worktree) throw new UserError("这个任务没有独立的工作树", "conflict");
+      if (t.status === "running" || r.request) throw new UserError("任务正在执行，请先停止", "conflict");
+      if (!within(r.worktree, this.treeRoot)) throw new UserError("这个目录不是任务看板创建的，不能删除");
+      if (await stat3(r.worktree).catch(() => null))
+        await this.git.removeTree(r.worktree).catch((e) => {
+          const m = textOf(e);
+          throw new UserError(/modified or untracked/i.test(m) ? "工作树里还有没提交的改动，请先提交或处理后再删除" : "删除失败：" + m);
+        });
+      r.worktree = void 0;
+      pushFeed(r, { at: this.now(), kind: "other", text: "删除了工作树", detail: `分支 ${r.branch} 仍然保留` });
+      return this.view(this.touch(t));
+    });
+  }
+  /* ---------- 完成、归档与撤销 ---------- */
+  undoable(id, change) {
+    this.writable();
+    const t = this.need(id);
+    const before = structuredClone(t);
+    change(t);
+    this.touch(t);
+    for (const [k, u] of this.undos) if (this.now() - u.at > UNDO_FOR) this.undos.delete(k);
+    const token2 = `${id}:${this.now()}:${this.undos.size}`;
+    this.undos.set(token2, { at: this.now(), before });
+    return { task: this.view(t), undo: token2 };
+  }
+  undo(token2) {
+    const u = this.undos.get(token2);
+    this.undos.delete(token2);
+    if (!u || this.now() - u.at > UNDO_FOR || this.lives.has(u.before.id)) throw new UserError("已经超过可撤销的时间");
+    this.store.tasks.set(u.before.id, u.before);
+    return { task: this.view(this.touch(u.before)) };
+  }
+  idle(id) {
+    const t = this.need(id);
+    if (t.status === "running" || this.lives.has(id)) throw new UserError("任务正在执行，请先停止或等待结束", "conflict");
+  }
+  accept(id) {
+    this.idle(id);
+    return this.undoable(id, (t) => {
+      const now = this.now();
+      t.run ??= { branch: t.branch, path: t.path, startedAt: now, now: "", calls: [], feed: [], files: [] };
+      t.run.endedAt ??= now;
+      pushFeed(t.run, { at: now, kind: "done", text: t.run.thread ? "验收通过" : "手动标记完成" });
+      Object.assign(t, { status: "done", reason: void 0, doneAt: now });
+    });
+  }
+  reopen(id) {
+    this.idle(id);
+    return this.undoable(id, (t) => Object.assign(t, { status: "todo", reason: void 0, doneAt: void 0, run: void 0 }));
+  }
+  archive(id) {
+    if (this.need(id).status !== "done") throw new UserError("只有已完成的任务可以归档", "conflict");
+    return this.undoable(id, (t) => this.slim(t));
+  }
+  /** 归档时精简记录，控制存储占用 */
+  slim(t) {
+    t.archivedAt = this.now();
+    const r = t.run;
+    if (!r) return;
+    r.messages = r.messages?.slice(-6).map((m) => ({ ...m, text: cut(m.text, 800) }));
+    r.baseline = void 0;
+    r.feed = r.feed.slice(0, 12).map(({ names: _, ...f }) => f);
+    r.files = r.files.slice(0, 50);
+  }
+  restore(id) {
+    this.writable();
+    const t = this.need(id);
+    const days = this.store.settings.autoArchiveDays;
+    t.archivedAt = void 0;
+    if (days && t.doneAt && this.now() - t.doneAt > days * DAY) t.doneAt = this.now();
+    return { task: this.view(this.touch(t)) };
+  }
+  delete(id) {
+    return this.exclusive(id, async () => {
+      const t = this.need(id);
+      const live = this.lives.get(id);
+      if (live) await this.halt(t, live);
+      this.store.remove(id);
+      void this.cleanImages(this.imagesOf(t));
+      this.d.post("removed", { id });
+      return null;
+    });
+  }
+  imagesOf(t) {
+    return [...t.images ?? [], ...(t.accept ?? []).flatMap((a) => a?.images ?? [])];
+  }
+  /** 清理没有任务使用的图片。复制出来的任务、可撤销的旧内容和未提交的表单也算在用 */
+  async cleanImages(only) {
+    if (this.store.readOnly || only?.length === 0) return;
+    const used = new Set([...this.store.tasks.values(), ...[...this.undos.values()].map((u) => u.before)].flatMap((t) => this.imagesOf(t)));
+    const draft = this.ui?.modal?.init;
+    if (draft) for (const id of this.imagesOf({ images: draft.images, accept: [...draft.accept ?? [], ...draft.line ? [draft.line] : []] })) used.add(id);
+    await this.images.clean(used, only).catch((e) => this.log("清理图片失败：" + textOf(e)));
+  }
+  saveSettings(days) {
+    this.writable();
+    if (![0, 3, 7, 30].includes(days)) throw new UserError("不支持的天数", "invalid_params");
+    this.store.settings = { autoArchiveDays: days };
+    this.store.saveMeta();
+    this.sweep();
+    this.postMeta();
+    return this.store.settings;
+  }
+  /** 自动归档 */
+  sweep() {
+    const days = this.store.settings.autoArchiveDays;
+    if (!days || this.store.readOnly) return;
+    for (const t of this.store.tasks.values()) {
+      if (t.status !== "done" || t.archivedAt || !t.doneAt || this.now() - t.doneAt <= days * DAY) continue;
+      this.slim(t);
+      this.touch(t);
+    }
+  }
+};
+
+// src/service/api.ts
+var Feed = class {
+  list = [];
+  // 用时间作起点，后台重启后旧序号一定对不上，界面会重新读取
+  seq = Date.now() * 1e3;
+  push(...change) {
+    this.list.push({ seq: ++this.seq, change });
+    if (this.list.length > 400) this.list.splice(0, 200);
+  }
+  get last() {
+    return this.seq;
+  }
+  since(n) {
+    const from = Number(n);
+    const first = this.list[0]?.seq ?? this.seq + 1;
+    if (!(from <= this.seq) || from < first - 1) return { seq: this.seq, list: [], reset: true };
+    const out = [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const { seq, change } of [...this.list].reverse()) {
+      if (seq <= from) break;
+      const key = change[0] === "task" || change[0] === "removed" ? change[1].id : change[0] === "meta" ? "meta" : String(seq);
+      if (!seen.has(key)) out.unshift(change);
+      seen.add(key);
+    }
+    return { seq: this.seq, list: out };
+  }
+};
+function makeApi(s2, feed2, saveUi = () => {
+}) {
+  const table = {
+    snapshot: async () => {
+      const seq = feed2.last;
+      return { ...await s2.snapshot(), seq };
+    },
+    events: (p) => feed2.since(p.since),
+    refresh: async () => {
+      await s2.refresh(true);
+      return s2.meta();
+    },
+    detail: (p) => s2.detail(p.id),
+    "ui.save": (p) => {
+      s2.ui = p;
+      saveUi(p);
+      return null;
+    },
+    "settings.save": (p) => s2.saveSettings(p.autoArchiveDays),
+    "task.save": (p) => s2.save(p),
+    "task.patch": (p) => s2.patch(p.id, p),
+    "task.run": (p) => s2.run(p.id, p.mode === "new" ? "new" : "here"),
+    "task.stop": (p) => s2.stop(p.id),
+    "task.reply": (p) => s2.reply(p.id, p.text),
+    "task.decide": (p) => s2.decide(p.id, p.request, p.decision),
+    "task.answer": (p) => s2.answer(p.id, p.request, p.answers),
+    "task.open": (p) => s2.open(p.id, !!p.direct),
+    "task.tidy": (p) => s2.tidy(p.id),
+    "task.accept": (p) => s2.accept(p.id),
+    "task.reopen": (p) => s2.reopen(p.id),
+    "task.archive": (p) => s2.archive(p.id),
+    "task.restore": (p) => s2.restore(p.id),
+    "task.delete": (p) => s2.delete(p.id),
+    "task.undo": (p) => s2.undo(p.token),
+    "image.put": (p) => s2.images.put(p),
+    "image.thumb": (p) => s2.images.thumb(p.id),
+    "image.read": (p) => s2.images.read(p.id, Number(p.i) || 0),
+    "file.locate": (p) => s2.locate(p.id, p.path),
+    "tool.create": (p) => create(s2, p),
+    "tool.list": (p) => list(s2, p)
+  };
+  return async (method, params) => {
+    const fn = Object.hasOwn(table, method) ? table[method] : void 0;
+    if (!fn) throw new UserError(`不支持的操作 ${method}`, "invalid_params");
+    return fn(params ?? {});
+  };
+}
+var STATUS = { todo: "未开始", running: "进行中", pending: "待处理", done: "已完成" };
+var line = (t) => ({ code: code(t), title: t.title, project: t.projectName, status: STATUS[t.status], priority: t.priority, due: t.due, waiting_for: t.status === "pending" ? t.run?.ask?.slice(0, 300) : void 0 });
+async function create(s2, p) {
+  await s2.refresh();
+  const want = String(p.project ?? "").trim();
+  const flat = (x) => x.replace(/[\\/]+/g, "/").replace(/\/$/, "").toLowerCase();
+  const last = (await s2.snapshot()).prefer;
+  const byPath = s2.workspaces.filter((w2) => want && (flat(want) + "/").startsWith(flat(w2.path) + "/")).sort((a, b) => b.path.length - a.path.length)[0];
+  const named = want && !byPath ? findProjects(s2.projects, want) : [];
+  const exact = named.filter((x) => x.name.toLowerCase() === want.toLowerCase());
+  const pick = exact.length === 1 ? exact[0] : named.length === 1 ? named[0] : void 0;
+  const w = byPath ?? (pick && s2.workspaces.find((x) => x.projectId === pick.id)) ?? (want ? void 0 : s2.workspaces.find((x) => x.id === last.workspaceId));
+  if (!w) throw new UserError(`请指定项目。可选：${(named.length ? named : s2.projects).slice(0, 30).map((x) => x.name).join("、") || "还没有项目，请先在 Codex 里添加"}`, "invalid_params");
+  const r = await s2.save({
+    title: p.title,
+    desc: p.description ?? "",
+    accept: (Array.isArray(p.acceptance) ? p.acceptance : []).map((text) => ({ text: String(text), done: false })),
+    projectId: w.projectId,
+    workspaceId: w.id,
+    model: last.model,
+    effort: last.effort,
+    access: "ask",
+    priority: p.priority ?? "normal",
+    worktree: !!p.worktree,
+    start: p.start,
+    due: p.due,
+    run: !!p.run
+  });
+  return { ...line(s2.store.tasks.get(r.task.id)), error: r.error };
+}
+function list(s2, p) {
+  const all = [...s2.store.tasks.values()].filter((t) => !t.archivedAt && (!p.status || t.status === p.status)).sort((a, b) => b.updatedAt - a.updatedAt);
+  return { total: all.length, tasks: all.slice(0, 50).map(line) };
+}
+
+// src/service/codex.ts
+import { spawn } from "node:child_process";
+import { access, readdir as readdir3, stat as stat4 } from "node:fs/promises";
+import os2 from "node:os";
+import path5 from "node:path";
+var CodexError = class extends Error {
+  info;
+  constructor(message, info) {
+    super(message);
+    this.info = info;
+  }
+};
+var exists = (f) => access(f).then(() => true, () => false);
+async function newest(root, name) {
+  const list2 = await Promise.all(
+    (await readdir3(root).catch(() => [])).map(async (d) => {
+      const file = path5.join(root, d, name);
+      return { file, at: (await stat4(file).catch(() => null))?.mtimeMs ?? 0 };
+    })
+  );
+  return list2.filter((x) => x.at).sort((a, b) => b.at - a.at)[0]?.file;
+}
+async function locate(env = process.env) {
+  const given = env.CODEX_TASKS_CODEX;
+  if (given) return /\.m?js$/.test(given) ? [process.execPath, given] : [given];
+  const win = process.platform === "win32";
+  if (win && env.LOCALAPPDATA) {
+    const file = await newest(path5.join(env.LOCALAPPDATA, "OpenAI", "Codex", "bin"), "codex.exe");
+    if (file) return [file];
+  }
+  if (process.platform === "darwin")
+    for (const dir2 of ["/Applications", path5.join(os2.homedir(), "Applications")]) {
+      const file = path5.join(dir2, "Codex.app", "Contents", "Resources", "codex");
+      if (await exists(file)) return [file];
+    }
+  const dirs = [...(env.PATH ?? env.Path ?? "").split(path5.delimiter), ...win ? [] : ["/opt/homebrew/bin", "/usr/local/bin", path5.join(os2.homedir(), ".local", "bin")]].filter(Boolean);
+  for (const dir2 of dirs) {
+    if (await exists(path5.join(dir2, win ? "codex.exe" : "codex"))) return [path5.join(dir2, win ? "codex.exe" : "codex")];
+    const js = path5.join(dir2, "node_modules", "@openai", "codex", "bin", "codex.js");
+    if (win && await exists(js)) return [process.execPath, js];
+  }
+  return void 0;
+}
+var ARGS = ["app-server", "-c", 'plugins."codex-tasks@codex-tasks".enabled=false'];
+var TIMEOUT = 6e4;
+var connect = async (cwd) => {
+  const cmd = await locate();
+  if (!cmd) throw new CodexError("没有找到 Codex，请先安装 Codex 桌面端或命令行");
+  const p = spawn(cmd[0], [...cmd.slice(1), ...ARGS], { cwd, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+  const waits = /* @__PURE__ */ new Map();
+  const heard = [];
+  const gone = [];
+  let id = 0;
+  let closing = false;
+  let ended = false;
+  let tail = "";
+  const end = (why) => {
+    if (ended) return;
+    ended = true;
+    for (const w of waits.values()) {
+      clearTimeout(w.timer);
+      w.no(new CodexError(why));
+    }
+    waits.clear();
+    if (!closing) for (const fn of gone) fn(why);
+  };
+  p.on("error", (e) => end("Codex 启动失败：" + e.message));
+  p.on("exit", (code2) => end(`Codex 意外退出${code2 ? `（代码 ${code2}）` : ""}${tail ? "：" + tail.trim().split("\n").at(-1).slice(0, 300) : ""}`));
+  p.stdin.on("error", () => {
+  });
+  p.stderr.setEncoding("utf8").on("data", (d) => tail = (tail + d).slice(-2e3));
+  let buf = "";
+  p.stdout.setEncoding("utf8").on("data", (d) => {
+    buf += d;
+    for (let i = buf.indexOf("\n"); i >= 0; i = buf.indexOf("\n")) {
+      const line2 = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line2) continue;
+      let m;
+      try {
+        m = JSON.parse(line2);
+      } catch {
+        continue;
+      }
+      if (m.method) {
+        for (const fn of heard) fn(m);
+        continue;
+      }
+      const w = waits.get(m.id);
+      if (!w) continue;
+      waits.delete(m.id);
+      clearTimeout(w.timer);
+      if (m.error) w.no(new CodexError(m.error.message ?? "请求失败", m.error.data));
+      else w.ok(m.result);
+    }
+  });
+  const send = (o) => void (!ended && p.stdin.write(JSON.stringify(o) + "\n"));
+  const link = {
+    call: (method, params = {}, timeout = TIMEOUT) => new Promise((ok, no) => {
+      if (ended) return no(new CodexError("Codex 已经退出"));
+      const n = ++id;
+      const timer = setTimeout(() => {
+        waits.delete(n);
+        no(new CodexError("Codex 没有响应"));
+      }, timeout);
+      waits.set(n, { ok, no, timer });
+      send({ id: n, method, params });
+    }),
+    listen: (fn) => void heard.push(fn),
+    answer: (n, result) => send({ id: n, result }),
+    refuse: (n) => send({ id: n, error: { code: -32601, message: "not supported" } }),
+    lost: (fn) => void gone.push(fn),
+    close: () => new Promise((ok) => {
+      closing = true;
+      if (ended || p.exitCode !== null) return ok();
+      const timer = setTimeout(() => p.kill(), 4e3);
+      p.once("exit", () => {
+        clearTimeout(timer);
+        ok();
+      });
+      p.stdin.end();
+    })
+  };
+  try {
+    await link.call("initialize", { clientInfo: { name: "codex-tasks", title: "Codex Tasks", version: "0.1.0" }, capabilities: { experimentalApi: true } }, 3e4);
+    send({ method: "initialized" });
+  } catch (e) {
+    void link.close();
+    throw e;
+  }
+  return link;
+};
+
+// src/service/store.ts
+var VERSION = 1;
+var CHUNK = 150 * 1024;
+var LAZY = 2e3;
+var size = (v) => Buffer.byteLength(JSON.stringify(v));
+var Store = class {
+  tasks = /* @__PURE__ */ new Map();
+  settings = { autoArchiveDays: 7 };
+  readOnly = false;
+  /** 最近一次写入失败的原因 */
+  lastError = "";
+  nextNo = 1;
+  chunks = /* @__PURE__ */ new Map();
+  queue = Promise.resolve();
+  timers = /* @__PURE__ */ new Map();
+  /** 写入失败、等待重试的任务 */
+  dirty = /* @__PURE__ */ new Set();
+  kv;
+  log;
+  constructor(kv2, log2 = () => {
+  }) {
+    this.kv = kv2;
+    this.log = log2;
+  }
+  async load() {
+    const meta = await this.kv.get("meta") ?? {};
+    if ((meta.version ?? VERSION) > VERSION) this.readOnly = true;
+    if (meta.settings) this.settings = { ...this.settings, ...meta.settings };
+    const keys = await this.kv.keys();
+    const stale = [];
+    for (const key of keys.filter((k) => k.startsWith("arc:"))) {
+      const list2 = await this.kv.get(key) ?? [];
+      this.chunks.set(key, list2.map((t) => t.id));
+      for (const t of list2) this.tasks.set(t.id, t);
+    }
+    for (const key of keys.filter((k) => k.startsWith("task:"))) {
+      const t = await this.kv.get(key);
+      if (!t?.id) continue;
+      const old = this.tasks.get(t.id);
+      if (old && old.updatedAt > t.updatedAt) {
+        stale.push(async () => void await this.kv.delete(key));
+        continue;
+      }
+      if (old) stale.push(() => this.dropFromChunk(t.id));
+      this.tasks.set(t.id, t);
+    }
+    this.nextNo = Math.max(meta.nextNo ?? 1, 1 + Math.max(0, ...[...this.tasks.values()].map((t) => t.no)));
+    if (!this.readOnly) for (const fn of stale) this.enqueue(fn);
+  }
+  takeNo() {
+    const n = this.nextNo++;
+    this.saveMeta();
+    return n;
+  }
+  saveMeta() {
+    this.enqueue(() => this.kv.set("meta", { version: VERSION, nextNo: this.nextNo, settings: this.settings }));
+  }
+  /** lazy 用于动态等高频变化，合并后写入 */
+  put(t, lazy = false) {
+    this.tasks.set(t.id, t);
+    if (lazy) {
+      if (!this.timers.has(t.id)) {
+        const timer = setTimeout(() => {
+          this.timers.delete(t.id);
+          this.write(t.id);
+        }, LAZY);
+        timer.unref?.();
+        this.timers.set(t.id, timer);
+      }
+      return;
+    }
+    this.cancel(t.id);
+    this.write(t.id);
+  }
+  remove(id) {
+    this.cancel(id);
+    this.tasks.delete(id);
+    this.enqueue(async () => {
+      await this.dropFromChunk(id);
+      await this.kv.delete("task:" + id);
+    });
+  }
+  /** 等全部写入完成。仍在合并等待中的先写出 */
+  async flush() {
+    for (const id of [...this.timers.keys()]) {
+      this.cancel(id);
+      this.write(id);
+    }
+    await this.queue;
+  }
+  cancel(id) {
+    clearTimeout(this.timers.get(id));
+    this.timers.delete(id);
+  }
+  /** 重试之前失败的写入 */
+  retry() {
+    if (this.lastError) for (const id of [...this.dirty]) this.write(id);
+  }
+  write(id) {
+    this.dirty.add(id);
+    this.enqueue(async () => {
+      const t = this.tasks.get(id);
+      if (!t) return void this.dirty.delete(id);
+      if (t.archivedAt) {
+        await this.putInChunk(t);
+        await this.kv.delete("task:" + id);
+      } else {
+        await this.kv.set("task:" + id, t);
+        await this.dropFromChunk(id);
+      }
+      this.dirty.delete(id);
+    });
+  }
+  async putInChunk(t) {
+    const own = [...this.chunks].find(([, ids]) => ids.includes(t.id))?.[0];
+    if (own) {
+      const list2 = this.listOf(own);
+      return void await this.kv.set(own, list2);
+    }
+    const extra = size(t);
+    for (const [key, ids] of this.chunks) {
+      const list2 = this.listOf(key);
+      if (size(list2) + extra > CHUNK) continue;
+      await this.kv.set(key, [...list2, t]);
+      ids.push(t.id);
+      return;
+    }
+    let n = 1;
+    while (this.chunks.has("arc:" + n)) n++;
+    await this.kv.set("arc:" + n, [t]);
+    this.chunks.set("arc:" + n, [t.id]);
+  }
+  listOf(key) {
+    return (this.chunks.get(key) ?? []).map((id) => this.tasks.get(id)).filter((t) => !!t);
+  }
+  async dropFromChunk(id) {
+    for (const [key, ids] of this.chunks) {
+      if (!ids.includes(id)) continue;
+      const left = ids.filter((x) => x !== id);
+      if (left.length) {
+        await this.kv.set(key, left.map((x) => this.tasks.get(x)).filter(Boolean));
+        this.chunks.set(key, left);
+      } else {
+        await this.kv.delete(key);
+        this.chunks.delete(key);
+      }
+      return;
+    }
+  }
+  enqueue(fn) {
+    if (this.readOnly) return;
+    this.queue = this.queue.then(fn).then(
+      () => void (this.lastError = ""),
+      (e) => {
+        this.lastError = String(e?.message ?? e);
+        this.log("保存失败：" + this.lastError);
+      }
+    );
+  }
+};
+
+// src/service/wire.ts
+function lines(s2, fn) {
+  let buf = "";
+  s2.setEncoding("utf8");
+  s2.on("data", (d) => {
+    buf += d;
+    const parts = buf.split("\n");
+    buf = parts.pop();
+    for (const x of parts) {
+      if (!x.trim()) continue;
+      let m;
+      try {
+        m = JSON.parse(x);
+      } catch {
+        continue;
+      }
+      fn(m);
+    }
+  });
+}
+
+// src/service/daemon.ts
+var IDLE = 3e4;
+var dir = process.argv[2] || dataDir();
+var logFile = path6.join(dir, "daemon.log");
+var log = (m) => void appendFile(logFile, `${(/* @__PURE__ */ new Date()).toISOString()} ${m.replace(/\s+/g, " ").slice(0, 500)}
+`).catch(() => {
+});
+process.on("uncaughtException", (e) => log("异常：" + (e.stack ?? e.message)));
+process.on("unhandledRejection", (e) => log("异常：" + (e?.stack ?? String(e))));
+var launch = (url) => new Promise((ok, no) => {
+  const [cmd, ...args] = process.platform === "win32" ? ["rundll32.exe", "url.dll,FileProtocolHandler", url] : process.platform === "darwin" ? ["open", url] : ["xdg-open", url];
+  execFile2(cmd, args, { windowsHide: true }, (e) => e ? no(new Error("无法打开 Codex 会话")) : ok());
+});
+await mkdir4(dir, { recursive: true });
+if ((await stat5(logFile).catch(() => null))?.size > 1 << 20) await rm3(logFile, { force: true });
+var token = Buffer.from(await secret(dir));
+var kv = fileKV(path6.join(dir, "data"));
+var feed = new Feed();
+var store = new Store(kv, log);
+var s = new Service({ store, connect, dir, log, launch, post: (event, payload) => feed.push(event, payload) });
+var saving;
+var api = makeApi(s, feed, (ui) => {
+  clearTimeout(saving);
+  saving = setTimeout(() => void kv.set("ui", ui).catch((e) => log("保存界面状态失败：" + e.message)), 500);
+});
+var sockets = /* @__PURE__ */ new Set();
+var polled = 0;
+var idleAt = Date.now();
+var leaving = false;
+var quit = async () => {
+  if (leaving) return;
+  leaving = true;
+  server.close();
+  await s.dispose().catch(() => {
+  });
+  process.exit(0);
+};
+var ready = Promise.resolve();
+var server = createServer((socket) => {
+  let known = false;
+  const send = (o) => void (!socket.destroyed && socket.write(JSON.stringify(o) + "\n"));
+  socket.on("error", () => {
+  });
+  socket.on("close", () => sockets.delete(socket));
+  lines(socket, async (m) => {
+    if (!known) {
+      const given = Buffer.from(String(m.hello?.token ?? ""));
+      if (given.length !== token.length || !timingSafeEqual(given, token)) return void socket.destroy();
+      known = true;
+      sockets.add(socket);
+      return send({ hello: { version: "0.1.0", busy: s.running > 0 } });
+    }
+    if (m.method === "quit") {
+      if (s.running) return send({ id: m.id, error: { message: "正在执行任务", code: "conflict" } });
+      send({ id: m.id, result: null });
+      return void quit();
+    }
+    if (m.method === "events") polled = Date.now();
+    try {
+      await ready;
+      send({ id: m.id, result: await api(m.method, m.params) ?? null });
+    } catch (e) {
+      const { code: code2, message } = e;
+      if (!code2) log(`${m.method} 失败：${message}`);
+      send({ id: m.id, error: { message, code: code2 ?? "action_failed" } });
+    }
+  });
+});
+server.on("error", (e) => {
+  if (e.code === "EADDRINUSE") process.exit(0);
+  log("无法启动：" + e.message);
+  process.exit(1);
+});
+var address = socketPath(dir);
+if (process.platform !== "win32") {
+  const { connect: dial } = await import("node:net");
+  const live = await new Promise((ok) => dial(address).on("connect", () => ok(true)).on("error", () => ok(false)));
+  if (live) process.exit(0);
+  await rm3(address, { force: true });
+}
+server.listen(address, () => {
+  log(`启动 ${"0.1.0"}`);
+  ready = (async () => {
+    s.ui = await kv.get("ui").catch(() => null);
+    await s.init();
+  })();
+});
+for (const sig2 of ["SIGINT", "SIGTERM"]) process.on(sig2, () => void quit());
+var tick = 0;
+setInterval(() => {
+  tick++;
+  if (Date.now() - polled < 15e3 || sockets.size && tick % 8 === 0) void s.look();
+  if (tick % 900 === 0) {
+    s.sweep();
+    void s.cleanImages();
+  }
+  if (store.lastError) {
+    store.retry();
+    if (tick % 15 === 0) feed.push("notice", `任务没有保存成功：${store.lastError}`);
+  }
+  if (sockets.size || s.running) idleAt = Date.now();
+  else if (Date.now() - idleAt > IDLE) void quit();
+}, 4e3);

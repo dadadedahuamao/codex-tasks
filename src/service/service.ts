@@ -1,0 +1,919 @@
+// 任务看板的核心逻辑：任务的保存、执行、答复和状态变化
+import { stat } from 'node:fs/promises'
+import path from 'node:path'
+import type { Access, Check, Codex, Decision, FeedItem, Meta, Model, Project, Reason, Run, Settings, Snapshot, Task, TaskDetail, TaskInput, TaskView, Workspace } from '../shared/types.ts'
+import { code, DAY } from '../shared/util.ts'
+import type { Any, Connect, Link, Note } from './codex.ts'
+import { codexHome } from './files.ts'
+import * as gitApi from './git.ts'
+import { Images } from './images.ts'
+import { addActivity, addMsg, type Asked, askText, cut, describe, explain, headline, lastWords, pushFeed, toMessages, toRequest } from './items.ts'
+import type { Store } from './store.ts'
+import { asksQuestion, DONE_MARK, splitMark } from './text.ts'
+
+export interface Deps {
+  store: Store
+  connect: Connect
+  /** 推送变化给界面 */
+  post: (event: 'task' | 'removed' | 'meta' | 'notice', payload: unknown) => void
+  /** 数据目录，图片和新建的工作树放在里面 */
+  dir: string
+  log?: (m: string) => void
+  now?: () => number
+  git?: typeof gitApi
+  /** 用系统默认方式打开链接 */
+  launch?: (url: string) => Promise<void>
+  /** 等待时间的倍率，测试时缩短 */
+  pace?: number
+}
+export class UserError extends Error {
+  code: string
+  constructor(message: string, code = 'action_failed') {
+    super(message)
+    this.code = code
+  }
+}
+type Waiting = Asked & { rpc: number | string }
+/** 正在由看板执行的一轮 */
+interface Live {
+  link: Link
+  run: Run
+  turn: string
+  /** 这一轮的全部内容，用来取最后的回复 */
+  items: Any[]
+  asked?: Waiting
+  /** 同时出现的其他请求，逐个处理 */
+  queue: Waiting[]
+  /** 已经发出、Codex 还没有读到的补充要求 */
+  extra: string[]
+  over: boolean
+}
+
+const UNDO_FOR = 30e3
+const CODEX_FOR = 5 * 6e4
+const FILES_FOR = 8e3
+/** 查询用的连接空闲多久后关闭 */
+const READER_FOR = 12e4
+/** 排队的回复多久没有开始处理就提醒用户 */
+const QUEUE_WAIT = 6e4
+/** 别处进行的一轮多久没有动静就不再当作进行中 */
+const OUTSIDE_WAIT = 30 * 6e4
+/** 三种权限对应的沙盒和审批方式 */
+const POLICY: Record<Access, { sandbox: string; approvalPolicy: string; approvalsReviewer: string }> = {
+  ask: { sandbox: 'workspace-write', approvalPolicy: 'on-request', approvalsReviewer: 'user' },
+  auto: { sandbox: 'workspace-write', approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' },
+  full: { sandbox: 'danger-full-access', approvalPolicy: 'never', approvalsReviewer: 'user' }
+}
+const PRIORITY = ['urgent', 'high', 'normal', 'low']
+const textOf = (e: unknown) => String((e as Error)?.message ?? e)
+const norm = (p: string) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p))
+const within = (p: string, root: string) => norm(p) === norm(root) || norm(p).startsWith(norm(root) + path.sep)
+/** 会话正被另一个 Codex 进程占用 */
+const occupied = (e: unknown) => /active writer|already (?:has|being)|locked|in use|another process/i.test(textOf(e))
+
+export class Service {
+  projects: Project[] = []
+  workspaces: Workspace[] = []
+  codex: Codex = { ready: true, models: [] }
+  images: Images
+  /** 视图、筛选和未提交的表单，关闭看板后再打开时还原 */
+  ui: unknown = null
+  private d: Deps
+  private now: () => number
+  private git: typeof gitApi
+  private pace: number
+  private lives = new Map<string, Live>()
+  private busy = new Set<string>()
+  private posting = new Map<string, NodeJS.Timeout>()
+  private filing = new Map<string, NodeJS.Timeout>()
+  private undos = new Map<string, { at: number; before: Task }>()
+  private metaJson = ''
+  private refreshing?: Promise<void>
+  private codexAt = 0
+  /** 只用于查询的连接，不占用任何会话 */
+  private reader?: Promise<Link>
+  private readAt = 0
+  private resting?: NodeJS.Timeout
+  /** 会话最近一次的更新时间，没有变化就不必再读 */
+  private seen = new Map<string, number>()
+  private active = new Map<string, number>()
+  private looking = false
+
+  constructor(d: Deps) {
+    this.d = d
+    this.now = d.now ?? Date.now
+    this.git = d.git ?? gitApi
+    this.pace = d.pace ?? 1
+    this.images = new Images(path.join(d.dir, 'images'))
+  }
+  get store() {
+    return this.d.store
+  }
+  private log(m: string) {
+    this.d.log?.(m)
+  }
+  private get treeRoot() {
+    return path.join(this.d.dir, 'worktrees')
+  }
+  /** 正在执行或正在处理的数量。不为零时后台不能退出 */
+  get running() {
+    return this.lives.size + this.busy.size
+  }
+
+  async init() {
+    await this.store.load()
+    this.sweep()
+    for (const t of this.store.tasks.values())
+      if (!t.archivedAt && t.run && !t.run.outside && (t.status === 'running' || t.run.request)) void this.recover(t)
+  }
+  async dispose() {
+    clearTimeout(this.resting)
+    for (const x of [...this.posting.values(), ...this.filing.values()]) clearTimeout(x)
+    await Promise.all([...[...this.lives.values()].map((l) => l.link.close()), this.reader?.then((l) => l.close(), () => {})])
+    await this.store.flush()
+  }
+
+  /* ---------- 项目、目录与模型 ---------- */
+  private read(method: string, params: unknown = {}, timeout?: number): Promise<Any> {
+    this.readAt = this.now()
+    if (!this.reader) {
+      const p = this.d.connect()
+      this.reader = p
+      const drop = () => void (this.reader === p && (this.reader = undefined))
+      p.then((l) => l.lost(drop), drop)
+      this.rest()
+    }
+    return this.reader.then((l) => l.call(method, params, timeout))
+  }
+  private rest() {
+    clearTimeout(this.resting)
+    this.resting = setTimeout(() => {
+      if (this.now() - this.readAt < READER_FOR) return this.rest()
+      const p = this.reader
+      this.reader = undefined
+      void p?.then((l) => l.close(), () => {})
+    }, READER_FOR / 2)
+    this.resting.unref?.()
+  }
+  private async pages(method: string) {
+    const out: Any[] = []
+    let cursor: string | null = null
+    do {
+      const r: Any = await this.read(method, { limit: 100, cursor })
+      out.push(...r.data)
+      cursor = r.nextCursor
+    } while (cursor && out.length < 1000)
+    return out
+  }
+  /** force 时重新读取模型和登录状态 */
+  refresh(force = false) {
+    if (force) this.codexAt = 0
+    this.refreshing ??= this.load().finally(() => (this.refreshing = undefined))
+    return this.refreshing
+  }
+  private async load() {
+    const stale = this.now() - this.codexAt > (this.codex.ready && this.codex.models.length ? CODEX_FOR : 1e4)
+    try {
+      await Promise.all([this.loadProjects(), stale && this.loadCodex()])
+    } catch (e) {
+      this.log('读取 Codex 信息失败：' + textOf(e))
+      if (!this.projects.length) this.codex = { ...this.codex, ready: false, problem: textOf(e) }
+    }
+    this.postMeta()
+  }
+  private postMeta() {
+    const json = JSON.stringify(this.meta())
+    if (json === this.metaJson) return
+    this.metaJson = json
+    this.d.post('meta', this.meta())
+  }
+  private async loadProjects() {
+    const own = [this.treeRoot, path.join(codexHome(), 'worktrees')]
+    const found = await Promise.all(
+      (await this.pages('project/list')).map(async (p) => {
+        const list: Workspace[] = []
+        let git = false
+        const add = (dir: string, branch: string) => {
+          if (!list.some((w) => norm(w.path) === norm(dir))) list.push({ id: dir, projectId: p.id, name: path.basename(dir) || dir, branch, path: dir })
+        }
+        for (const { path: root } of (p.roots ?? []) as { path: string }[]) {
+          if (!root || !(await stat(root).then((s) => s.isDirectory(), () => false))) continue
+          const trees = await this.git.trees(root)
+          if (!trees) {
+            add(root, '')
+            continue
+          }
+          git = true
+          const here = trees.find((x) => norm(x.path) === norm(root))
+          if (here) {
+            add(root, here.branch)
+            // Codex 和看板自己建的工作树属于别的任务，不列出来
+            for (const x of trees) if (!own.some((o) => within(x.path, o))) add(x.path, x.branch)
+          } else {
+            // 项目是仓库里的子目录
+            const top = await this.git.top(root)
+            add(root, (top && trees.find((x) => norm(x.path) === norm(top))?.branch) || '')
+          }
+        }
+        return list.length ? { project: { id: p.id, name: p.name, git, dir: path.basename(list[0]!.path) } satisfies Project, list } : null
+      })
+    )
+    this.projects = found.flatMap((f) => (f ? [f.project] : []))
+    this.workspaces = found.flatMap((f) => f?.list ?? [])
+  }
+  private async loadCodex() {
+    this.codexAt = this.now()
+    const [models, conf] = await Promise.all([this.pages('model/list'), this.read('config/read').then((r) => r.config ?? {}, () => ({}))])
+    this.codex = {
+      ready: this.codex.ready || !this.codex.models.length,
+      problem: this.codex.models.length ? this.codex.problem : undefined,
+      models: models
+        .filter((m) => !m.hidden)
+        .map((m): Model => ({ id: m.model ?? m.id, name: m.displayName || m.id, note: m.description || undefined, efforts: (m.supportedReasoningEfforts ?? []).map((e: Any) => e.reasoningEffort), effort: m.defaultReasoningEffort })),
+      model: conf.model ?? undefined,
+      effort: conf.model_reasoning_effort ?? undefined
+    }
+    // 登录状态要几秒才能返回，不让界面等它
+    void this.read('account/read', {}, 2e4).then(
+      (a) => {
+        const out = a.requiresOpenaiAuth && !a.account
+        this.codex = { ...this.codex, ready: !out, problem: out ? '还没有登录 Codex。请先在 Codex 里登录，再回来执行任务。' : undefined }
+        this.postMeta()
+      },
+      () => {}
+    )
+  }
+  meta(): Meta {
+    return { projects: this.projects, workspaces: this.workspaces, codex: this.codex, settings: this.store.settings }
+  }
+  async snapshot(): Promise<Omit<Snapshot, 'seq'>> {
+    // 已有上次的结果时先用着，读到变化后再推送
+    const wait = this.refresh()
+    await (this.metaJson ? Promise.race([wait, new Promise((r) => setTimeout(r, 400 * this.pace))]) : wait)
+    const tasks = [...this.store.tasks.values()]
+    const last = tasks.reduce<Task | undefined>((a, b) => (a && a.no > b.no ? a : b), undefined)
+    return {
+      ...this.meta(),
+      tasks: tasks.map((t) => this.view(t)),
+      prefer: last ? { workspaceId: last.workspaceId, model: last.model, effort: last.effort, access: last.access, worktree: last.worktree } : {},
+      ui: this.ui,
+      readOnly: this.store.readOnly
+    }
+  }
+  view(t: Task): TaskView {
+    const { run: r, ...rest } = t
+    if (!r) return rest
+    const { startedAt, endedAt, now, calls, ask, request, thread, worktree, outside } = r
+    return { ...rest, branch: r.branch, path: r.path, run: { startedAt, endedAt, now, calls, ask, request, thread, worktree, outside } }
+  }
+  detail(id: string): TaskDetail {
+    const r = this.need(id).run
+    return { id, feed: (r?.feed ?? []).map(({ names: _, ...f }) => f), files: r?.files ?? [], messages: r?.messages ?? [], result: r?.result }
+  }
+  private need(id: string) {
+    const t = this.store.tasks.get(id)
+    if (!t) throw new UserError('任务已经不存在', 'invalid_params')
+    return t
+  }
+  private writable() {
+    if (this.store.readOnly) throw new UserError('任务数据由更新版本的插件创建，请先升级插件', 'conflict')
+  }
+
+  /* ---------- 保存与推送 ---------- */
+  /** lazy 用于动态等高频变化：合并写入，也不改变更新时间 */
+  private touch(t: Task, lazy = false) {
+    // 任务已删除或已被撤销操作替换，迟到的异步结果直接丢弃
+    if (this.store.tasks.get(t.id) !== t) return t
+    if (!lazy) t.updatedAt = this.now()
+    this.store.put(t, lazy)
+    if (!this.posting.has(t.id))
+      this.posting.set(
+        t.id,
+        setTimeout(() => {
+          this.posting.delete(t.id)
+          const cur = this.store.tasks.get(t.id)
+          if (cur) this.d.post('task', this.view(cur))
+        }, 200 * this.pace)
+      )
+    return t
+  }
+  /** 整理界面传来的内容，只保留有效的图片编号 */
+  private pics(list: unknown, max: number) {
+    const ids = Array.isArray(list) ? [...new Set(list.filter(Images.valid))].slice(0, max) : []
+    return ids.length ? ids : undefined
+  }
+  private checks(list: Check[] | undefined): Check[] {
+    return (list ?? [])
+      .map((a) => ({ text: String(a?.text ?? '').trim().slice(0, 300), done: !!a?.done, images: this.pics(a?.images, 4) }))
+      .filter((a) => a.text || a.images)
+      .slice(0, 30)
+      .map((a) => ({ ...a, text: a.text || '与图片一致' }))
+  }
+  async save(v: TaskInput): Promise<{ task: TaskView; error?: string }> {
+    this.writable()
+    const title = String(v.title ?? '').trim().slice(0, 120)
+    if (!title) throw new UserError('请填写任务名称', 'invalid_params')
+    const old = v.id ? this.need(v.id) : undefined
+    const common = {
+      title, desc: String(v.desc ?? '').trim().slice(0, 2e4), images: this.pics(v.images, 9), accept: this.checks(v.accept),
+      priority: PRIORITY.includes(v.priority) ? v.priority : ('normal' as const), model: v.model || undefined, effort: v.effort || undefined,
+      access: Object.hasOwn(POLICY, v.access) ? v.access : ('ask' as const), start: v.start || undefined, due: v.due || undefined
+    }
+    // 执行过的任务不能再换项目和目录
+    if (old && old.status !== 'todo') return { task: this.view(this.touch(Object.assign(old, common))) }
+
+    const at = () => this.workspaces.find((x) => x.id === v.workspaceId)
+    if (!at()) await this.refresh()
+    const w = at()
+    if (!w && old?.workspaceId !== v.workspaceId) throw new UserError('请选择一个可用的项目', 'invalid_params')
+    const place = w ? { projectId: w.projectId, projectName: this.projects.find((p) => p.id === w.projectId)?.name ?? w.name, workspaceId: w.id, branch: w.branch, path: w.path } : {}
+    const extra = { ...common, ...place, worktree: !!v.worktree }
+    if (old) return { task: this.view(this.touch(Object.assign(old, extra))) }
+
+    const now = this.now()
+    const no = this.store.takeNo()
+    const t = { id: `t${no}-${now.toString(36)}`, no, status: 'todo', createdAt: now, updatedAt: now, ...extra } as Task
+    this.store.tasks.set(t.id, t)
+    this.touch(t)
+    if (!v.run) return { task: this.view(t) }
+    try {
+      return { task: await this.run(t.id, t.worktree ? 'new' : 'here') }
+    } catch (e) {
+      // 任务已经创建，只是没能启动，留在未开始并告知原因
+      return { task: this.view(t), error: textOf(e) }
+    }
+  }
+  patch(id: string, p: Partial<Pick<Task, 'priority' | 'accept'>>) {
+    this.writable()
+    const t = this.need(id)
+    const at = t.updatedAt
+    if (p.priority && PRIORITY.includes(p.priority)) t.priority = p.priority
+    if (p.accept) t.accept = this.checks(p.accept)
+    this.touch(t)
+    t.updatedAt = at
+    return this.view(t)
+  }
+
+  /* ---------- 执行 ---------- */
+  private async exclusive<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    this.writable()
+    if (this.busy.has(id)) throw new UserError('上一步操作还没有完成，请稍候', 'conflict')
+    this.busy.add(id)
+    try {
+      return await fn()
+    } finally {
+      this.busy.delete(id)
+    }
+  }
+  /** 交给 Codex 的任务说明。图片随消息一起发送，正文里按顺序编号 */
+  brief(t: Task) {
+    const pics: string[] = []
+    const label = (ids: string[]) => ids.map((id) => `图片 ${pics.push(id)}`).join('、')
+    const parts = [t.title]
+    if (t.desc) parts.push(t.desc)
+    if (t.images?.length) parts.push(`任务图片：${label(t.images)}`)
+    if (t.accept.length) parts.push('验收标准：\n' + t.accept.map((a, i) => `${i + 1}. ${a.text}${a.images?.length ? `（见${label(a.images)}）` : ''}`).join('\n'))
+    if (pics.length) parts.push(`随消息附上了 ${pics.length} 张图片，按上面的编号排列。它们是需求的一部分。`)
+    parts.push('完成后请用几句话说明改了什么、怎么验证的。如果需要我做决定，请直接提问并等待我的回复。')
+    parts.push(`只有全部要求都做完并验证过，才在回复的最后单独写一行「${DONE_MARK}」。只完成了其中一步，或者还要等我确认才能继续时，不要写这一行。`)
+    return { text: parts.join('\n\n'), pics }
+  }
+  private input(text: string, pics: string[] = []) {
+    return [{ type: 'text', text, text_elements: [] }, ...pics.map((id) => ({ type: 'localImage', path: this.images.file(id) }))]
+  }
+  run(id: string, mode: 'here' | 'new') {
+    return this.exclusive(id, async () => {
+      const t = this.need(id)
+      if (t.status === 'running') throw new UserError('任务正在执行', 'conflict')
+      if (t.run?.request) throw new UserError('Codex 正在等你答复，请先处理或停止', 'conflict')
+      const at = () => this.workspaces.find((x) => x.id === t.workspaceId)
+      if (!at()) await this.refresh()
+      const w = at()
+      if (!w) throw new UserError(t.status === 'todo' ? '项目目录已经不存在，请编辑任务重新选择' : '项目目录已经不存在，可以移回「未开始」后重新选择')
+      if (!this.codex.ready && this.codex.problem) throw new UserError(this.codex.problem)
+      let tree: gitApi.Tree | undefined
+      if (mode === 'new') {
+        if (!this.projects.find((p) => p.id === w.projectId)?.git) throw new UserError('这个项目不是 Git 仓库，不能新建工作树')
+        const name = code(t).toLowerCase()
+        tree = await this.git.addTree(w.path, path.join(this.treeRoot, path.basename(w.path) || 'project', name), 'codex/' + name).catch((e) => {
+          throw new UserError('新建工作树失败：' + textOf(e))
+        })
+      }
+      const cwd = tree?.path ?? w.path
+      const run: Run = { branch: tree?.branch ?? w.branch, path: cwd, worktree: tree?.path, startedAt: this.now(), now: '正在启动 Codex', calls: [], feed: [], files: [], messages: [] }
+      let link: Link | undefined
+      try {
+        run.base = await this.git.head(cwd)
+        if (!tree) run.baseline = this.git.baselineOf((await this.git.changes(cwd, run.base)) ?? [])
+        link = await this.d.connect(cwd)
+        const { thread } = await link.call('thread/start', { cwd, model: t.model ?? null, projectId: w.projectId, serviceName: 'codex-tasks', ...POLICY[t.access] })
+        run.thread = thread.id
+        await link.call('thread/name/set', { threadId: thread.id, name: cut(`${code(t)} ${t.title}`, 80) }).catch((e) => this.log('会话命名失败：' + textOf(e)))
+        pushFeed(run, { at: run.startedAt, kind: 'start', text: '启动 Codex', detail: run.branch || run.path })
+        const { text, pics } = this.brief(t)
+        await this.begin(t, run, link, this.input(text, pics))
+      } catch (e) {
+        await link?.close()
+        // 什么都还没有做，刚建好的工作树一并收回
+        if (tree) await this.git.removeTree(tree.path).catch(() => {})
+        throw new UserError('Codex 启动失败：' + explain({ message: textOf(e) }))
+      }
+      return this.view(this.touch(t))
+    })
+  }
+  /** 开始新的一轮，并把任务标记为进行中。没有开始成功时恢复原样 */
+  private async begin(t: Task, run: Run, link: Link, input: unknown) {
+    const live: Live = { link, run, turn: '', items: [], queue: [], extra: [], over: false }
+    const before = { status: t.status, reason: t.reason, doneAt: t.doneAt, run: t.run }
+    const { endedAt, ask, outside, queued } = run
+    Object.assign(run, { endedAt: undefined, ask: undefined, request: undefined, outside: undefined, queued: undefined })
+    Object.assign(t, { status: 'running', reason: undefined, doneAt: undefined, run })
+    this.lives.set(t.id, live)
+    link.listen((n) => this.hear(t, live, n))
+    link.lost((why) => {
+      // 请求还没有返回时，由下面的 catch 处理
+      if (live.over || !live.turn) return
+      this.end(t, live)
+      this.pend(t, 'lost', `${why}\n会话仍然保留，可以继续。`, { kind: 'fail', text: 'Codex 意外退出' })
+    })
+    try {
+      const { turn } = await link.call('turn/start', { threadId: run.thread, input, model: t.model ?? null, effort: t.effort ?? null })
+      live.turn = run.turn = turn.id
+      if (run.now.startsWith('正在')) run.now = '正在思考'
+    } catch (e) {
+      if (live.over) return
+      this.end(t, live)
+      Object.assign(run, { endedAt, ask, outside, queued })
+      Object.assign(t, before)
+      throw e
+    }
+  }
+  private end(t: Task, live: Live) {
+    live.over = true
+    live.run.request = undefined
+    if (live.extra.length) live.run.unsent = live.extra
+    if (this.lives.get(t.id) === live) this.lives.delete(t.id)
+    void live.link.close()
+  }
+
+  private hear(t: Task, live: Live, n: Note) {
+    if (live.over) return
+    const r = live.run
+    const p = n.params ?? {}
+    if (n.id !== undefined) return this.asked(t, live, n)
+    if (n.method === 'item/started') {
+      const a = describe(p.item, r.path)
+      // 搜索内容要到完成时才知道
+      if (!a || (a.kind === 'web' && !a.target)) return
+      addActivity(r, a, this.now())
+      this.touch(t, true)
+    } else if (n.method === 'item/completed') {
+      const { item } = p
+      live.items.push(item)
+      if (item.type === 'agentMessage' && item.text?.trim()) r.now = headline(item.text) || r.now
+      if (item.type === 'userMessage') live.extra = live.extra.filter((x) => !item.content?.some((c: Any) => c.text === x))
+      if (item.type === 'webSearch') {
+        const a = describe(item, r.path)
+        if (a?.target) addActivity(r, a, this.now())
+      }
+      if (item.type === 'fileChange') this.note(r, item)
+      if (item.type === 'fileChange' || item.type === 'commandExecution') this.queueFiles(t)
+      // 用户说的话在发送时已经记录
+      if (item.type !== 'userMessage' && addMsg((r.messages ??= []), item, r.path)) this.touch(t, true)
+    } else if (n.method === 'serverRequest/resolved') {
+      // 请求在别处得到处理，或已经超时
+      if (live.asked?.rpc === p.requestId) this.next(t, live)
+      else live.queue = live.queue.filter((x) => x.rpc !== p.requestId)
+    } else if (n.method === 'turn/completed' && (!live.turn || p.turn.id === live.turn)) {
+      // 极快结束的一轮，通知可能早于请求的返回
+      live.turn = r.turn = p.turn.id
+      this.end(t, live)
+      this.settle(t, p.turn, lastWords(live.items) || lastWords(p.turn.items))
+    }
+  }
+  /** 不是 Git 目录时，从会话里记录改过的文件 */
+  private note(r: Run, item: Any) {
+    if (r.base) return
+    for (const c of item.changes ?? []) {
+      const file = path.isAbsolute(c.path) ? path.relative(r.path, c.path).replace(/\\/g, '/') : c.path
+      if (!r.files.some((f) => f.path === file)) r.files.push({ path: file, add: -1, del: -1 })
+    }
+  }
+  /** 一轮结束，决定是等确认、等验收还是失败 */
+  private settle(t: Task, turn: Any, last: string) {
+    const r = t.run!
+    const { text, done } = splitMark(last)
+    if (text) r.result = text
+    r.outside = undefined
+    if (turn.status === 'failed') {
+      const why = explain(turn.error)
+      ;(r.messages ??= []).push({ role: 'error', text: why })
+      this.pend(t, 'failed', why, { kind: 'fail', text: '执行失败' })
+    } else if (turn.status === 'interrupted') this.pend(t, 'stopped', '执行被中断，会话仍然保留，可以继续。', { kind: 'stop', text: '执行被中断' })
+    else if (!done && asksQuestion(text)) this.pend(t, 'question', text, { kind: 'ask', text: '等你确认' })
+    // 停下来却没有报告完成，多半只做完了其中一步，不能提示验收
+    else if (!done && text && !r.reported) this.pend(t, 'paused', text, { kind: 'ask', text: 'Codex 停下了，没有报告任务完成' })
+    else this.pend(t, 'review', text || '本轮执行已结束，请检查结果。', { kind: 'done', text: '本轮执行结束' })
+    if (done && turn.status === 'completed') r.reported = true
+    void this.collect(t)
+  }
+  private pend(t: Task, reason: Reason, ask: string, feed: Omit<FeedItem, 'at'>) {
+    const r = t.run!
+    const now = this.now()
+    Object.assign(r, { ask, endedAt: now, queued: undefined })
+    pushFeed(r, { at: now, ...feed })
+    Object.assign(t, { status: 'pending', reason, doneAt: undefined })
+    this.touch(t)
+  }
+
+  /* ---------- 请求与答复 ---------- */
+  private asked(t: Task, live: Live, n: Note) {
+    const a = toRequest(n.method, n.params ?? {}, `${n.params?.turnId ?? ''}:${n.id}`, live.run.path)
+    if (!a) return live.link.refuse(n.id!)
+    const item = { ...a, rpc: n.id! }
+    if (live.asked) live.queue.push(item)
+    else this.show(t, live, item)
+  }
+  private show(t: Task, live: Live, item: Waiting) {
+    live.asked = item
+    live.run.request = item.request
+    const q = item.request.kind === 'question'
+    this.pend(t, q ? 'question' : 'permission', askText(item.request), { kind: 'ask', text: q ? '提出问题' : '请求授权', detail: this.what(item) })
+  }
+  private what = (a: Asked) => (a.request.what ? cut(a.request.what.split('\n')[0]!, 160) : undefined)
+  /** 当前请求已经处理，显示下一个或继续执行 */
+  private next(t: Task, live: Live) {
+    live.asked = undefined
+    live.run.request = undefined
+    const more = live.queue.shift()
+    if (more) return this.show(t, live, more)
+    Object.assign(live.run, { ask: undefined, endedAt: undefined, now: '正在思考' })
+    Object.assign(t, { status: 'running', reason: undefined })
+    this.touch(t)
+  }
+  private pending(id: string, request: string) {
+    this.writable()
+    const t = this.need(id)
+    const live = this.lives.get(id)
+    if (!live?.asked || live.asked.request.id !== request) throw new UserError('这项请求已经处理过了', 'conflict')
+    return { t, live, a: live.asked }
+  }
+  decide(id: string, request: string, decision: Decision) {
+    const { t, live, a } = this.pending(id, request)
+    const text = ({ allow: '你允许了一次', session: '你允许了这次会话里的同类操作', deny: '你拒绝了请求' } as Record<string, string>)[decision]
+    if (!a.decide || !text) throw new UserError('这项请求需要填写内容', 'invalid_params')
+    live.link.answer(a.rpc, a.decide(decision))
+    pushFeed(live.run, { at: this.now(), kind: 'reply', text, detail: this.what(a) })
+    this.next(t, live)
+    return this.view(t)
+  }
+  answer(id: string, request: string, answers: Record<string, string>) {
+    const { t, live, a } = this.pending(id, request)
+    if (!a.answer) throw new UserError('这项请求不需要填写内容', 'invalid_params')
+    live.link.answer(a.rpc, a.answer(Object.fromEntries(Object.entries(answers ?? {}).map(([k, v]) => [k, String(v).slice(0, 4000)]))))
+    pushFeed(live.run, { at: this.now(), kind: 'reply', text: '你回答了问题' })
+    this.next(t, live)
+    return this.view(t)
+  }
+  /** 让正在进行的一轮停下并关闭它的进程 */
+  private async halt(t: Task, live: Live) {
+    live.over = true
+    await live.link.call('turn/interrupt', { threadId: live.run.thread, turnId: live.turn }, 5000).catch((e) => this.log('停止请求失败：' + textOf(e)))
+    // 留一点时间保存已经产生的内容
+    await new Promise((r) => setTimeout(r, 300 * this.pace))
+    this.end(t, live)
+  }
+  stop(id: string) {
+    return this.exclusive(id, async () => {
+      const t = this.need(id)
+      const live = this.lives.get(id)
+      if (t.run?.outside) throw new UserError('这一轮在 Codex 的会话里进行，请打开会话停止')
+      // 后台重启等情况下，任务可能已经没有对应的执行
+      if (live) await this.halt(t, live)
+      else if (t.status !== 'running') throw new UserError('任务没有在执行', 'conflict')
+      this.pend(t, 'stopped', '执行已中断，会话仍然保留。请检查已经写入的改动，再决定继续会话、重新执行或标记完成。', { kind: 'stop', text: '你停止了执行' })
+      void this.collect(t)
+      return this.view(t)
+    })
+  }
+  async reply(id: string, text: string) {
+    const msg = String(text ?? '').trim().slice(0, 1e4)
+    if (!msg) throw new UserError('请填写内容', 'invalid_params')
+    return this.exclusive(id, async () => {
+      const t = this.need(id)
+      const r = t.run
+      if (!r?.thread || t.status === 'todo' || t.archivedAt) throw new UserError('任务当前不能回复', 'conflict')
+      if (r.request) throw new UserError('请先处理上面的请求', 'conflict')
+      const record = (what: string) => {
+        ;(r.messages ??= []).push({ role: 'user', text: cut(msg, 4000) })
+        pushFeed(r, { at: this.now(), kind: 'reply', text: what, detail: cut(msg, 160) })
+        return this.view(this.touch(t))
+      }
+      const live = this.lives.get(id)
+      if (live) {
+        const sent = await live.link.call('turn/steer', { threadId: r.thread, expectedTurnId: live.turn, input: this.input(msg) }).then(
+          () => true,
+          (e) => {
+            // 恰好在这时结束，改为开始新的一轮
+            if (live.over) return false
+            throw new UserError('发送失败：' + textOf(e))
+          }
+        )
+        if (sent) {
+          live.extra.push(msg)
+          return record('你补充了要求')
+        }
+      }
+      if (r.outside) return this.enqueue(t, msg, record)
+      const before = r.now
+      let link: Link | undefined
+      try {
+        link = await this.d.connect(await stat(r.path).then(() => r.path, () => undefined))
+        await link.call('thread/resume', { threadId: r.thread, excludeTurns: true, model: t.model ?? null, ...POLICY[t.access] })
+        r.now = '正在处理你的回复'
+        // 先记录再开始，新的内容才会排在后面
+        record('你回复了 Codex')
+        try {
+          await this.begin(t, r, link, this.input([...(r.unsent ?? []), msg].join('\n\n')))
+          r.unsent = undefined
+        } catch (e) {
+          r.messages!.pop()
+          r.feed.shift()
+          throw e
+        }
+        return this.view(this.touch(t))
+      } catch (e) {
+        await link?.close()
+        r.now = before
+        this.touch(t)
+        if (occupied(e)) return this.enqueue(t, msg, record)
+        if (/no rollout found|not found|no such/i.test(textOf(e))) throw new UserError('原来的会话已经不在，请重新执行')
+        throw new UserError('发送失败：' + explain({ message: textOf(e) }))
+      }
+    })
+  }
+  /** 会话正在 Codex 里打开：把回复放进它的队列，由那边处理 */
+  private async enqueue(t: Task, msg: string, record: (what: string) => TaskView) {
+    const r = t.run!
+    await this.read('thread/queue/add', { threadId: r.thread, clientUserMessageId: `codex-tasks-${this.now().toString(36)}`, input: this.input(msg) }).catch((e) => {
+      throw new UserError('发送失败：' + textOf(e))
+    })
+    if (t.status !== 'running') {
+      Object.assign(r, { outside: true, queued: this.now(), endedAt: undefined, ask: undefined, now: '等 Codex 会话处理你的回复' })
+      Object.assign(t, { status: 'running', reason: undefined, doneAt: undefined })
+    }
+    return record('你回复了 Codex')
+  }
+
+  /* ---------- 在 Codex 里继续的会话 ---------- */
+  /** 后台重启后，核对中断时正在进行的任务 */
+  private async recover(t: Task) {
+    const r = t.run!
+    r.request = undefined
+    const turn = r.thread && (await this.latest(r.thread).catch(() => undefined))
+    if (t.run !== r || this.lives.has(t.id)) return
+    if (turn && turn.id === r.turn && turn.completedAt) return this.finish(t, turn)
+    this.pend(t, 'lost', '执行途中任务看板的后台退出了，Codex 没有做完。会话仍然保留，可以继续。', { kind: 'fail', text: '执行中断' })
+    void this.collect(t)
+  }
+  private async latest(thread: string): Promise<Any> {
+    return (await this.read('thread/turns/list', { threadId: thread, limit: 1, sortDirection: 'desc', itemsView: 'full' })).data[0]
+  }
+  private async talk(r: Run) {
+    return toMessages((await this.read('thread/read', { threadId: r.thread, includeTurns: true })).thread.turns, r.path)
+  }
+  /** 定时检查：用户可能直接在 Codex 的会话窗口里继续了任务 */
+  async look() {
+    if (this.looking || this.store.readOnly) return
+    const list = [...this.store.tasks.values()]
+      .filter((t) => t.run?.thread && !t.archivedAt && !this.lives.has(t.id) && !this.busy.has(t.id))
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 100)
+    if (!list.length) return
+    this.looking = true
+    try {
+      const { data } = await this.read('thread/list', { includedThreadIds: list.map((t) => t.run!.thread!), limit: 100 })
+      const at = new Map<string, number>(data.map((x: Any) => [x.id, x.updatedAt]))
+      for (const t of list) {
+        const id = t.run?.thread
+        const stamp = id && at.get(id)
+        if (!id || !stamp) continue
+        const moved = this.seen.get(id) !== stamp
+        if (moved) {
+          this.seen.set(id, stamp)
+          this.active.set(id, this.now())
+        }
+        if (moved || t.run!.outside) await this.peek(t).catch((e) => this.log('读取会话失败：' + textOf(e)))
+      }
+    } catch (e) {
+      this.log('检查会话失败：' + textOf(e))
+    } finally {
+      this.looking = false
+    }
+  }
+  private async peek(t: Task) {
+    const r = t.run!
+    const turn = await this.latest(r.thread!)
+    if (t.run !== r || this.lives.has(t.id) || this.busy.has(t.id)) return
+    // 正在进行的一轮，从别的进程看是「中断」但没有结束时间
+    const going = !!turn && !turn.completedAt && (turn.status === 'inProgress' || turn.status === 'interrupted')
+    if (!turn || turn.id === r.turn) {
+      if (!r.outside) return
+      if (r.queued) {
+        if (this.now() - r.queued < QUEUE_WAIT) return
+        r.outside = undefined
+        return this.pend(t, 'paused', '回复已经放进会话的队列，但 Codex 还没有处理。请打开会话查看。', { kind: 'ask', text: '回复还没有处理' })
+      }
+      if (!going) return this.finish(t, turn)
+      if (this.now() - (this.active.get(r.thread!) ?? this.now()) > OUTSIDE_WAIT) return this.finish(t, { ...turn, status: 'interrupted' })
+      return this.follow(t)
+    }
+    r.turn = turn.id
+    r.queued = undefined
+    if (!going) return this.finish(t, turn)
+    if (t.status !== 'running') pushFeed(r, { at: this.now(), kind: 'reply', text: '你在 Codex 会话里继续了工作' })
+    Object.assign(r, { outside: true, endedAt: undefined, ask: undefined, now: 'Codex 会话正在处理' })
+    Object.assign(t, { status: 'running', reason: undefined, doneAt: undefined })
+    this.touch(t)
+    await this.follow(t)
+  }
+  /** 同步会话里的新内容 */
+  private async follow(t: Task) {
+    const r = t.run!
+    const list = await this.talk(r)
+    if (t.run !== r || JSON.stringify(list) === JSON.stringify(r.messages)) return
+    r.messages = list
+    const last = list.at(-1)
+    if (last && last.role !== 'user') r.now = last.role === 'agent' ? headline(last.text) : last.text
+    this.queueFiles(t)
+    this.touch(t, true)
+  }
+  private async finish(t: Task, turn: Any) {
+    const r = t.run!
+    const list = await this.talk(r).catch(() => r.messages ?? [])
+    if (t.run !== r || this.lives.has(t.id)) return
+    // 失败说明由 settle 统一添加
+    r.messages = turn.status === 'failed' && list.at(-1)?.role === 'error' ? list.slice(0, -1) : list
+    this.settle(t, turn, lastWords(turn.items))
+  }
+
+  /** 返回会话链接。direct 为真时由系统打开 */
+  async open(id: string, direct = false) {
+    const r = this.need(id).run
+    if (!r?.thread) throw new UserError('任务还没有会话')
+    const url = `codex://threads/${r.thread}`
+    if (direct) await this.d.launch?.(url)
+    return { url }
+  }
+  async locate(id: string, file: string) {
+    const r = this.need(id).run
+    if (!r) throw new UserError('任务还没有执行过')
+    const root = (await this.git.top(r.path)) ?? r.path
+    const full = path.resolve(root, String(file))
+    if (!within(full, root)) throw new UserError('文件不在项目里', 'invalid_params')
+    if (!(await stat(full).catch(() => null))) throw new UserError('文件已经不存在')
+    return full
+  }
+
+  /* ---------- 文件变更 ---------- */
+  private queueFiles(t: Task) {
+    if (this.filing.has(t.id)) return
+    this.filing.set(
+      t.id,
+      setTimeout(() => {
+        this.filing.delete(t.id)
+        void this.collect(t)
+      }, FILES_FOR * this.pace)
+    )
+  }
+  private async collect(t: Task) {
+    const r = t.run
+    if (!r?.base) return
+    const list = await this.git.changes(r.path, r.base)
+    if (!list || t.run !== r) return
+    const files = this.git.sinceBaseline(list, r.baseline)
+    if (JSON.stringify(files) === JSON.stringify(r.files)) return
+    r.files = files
+    this.touch(t, true)
+  }
+  tidy(id: string) {
+    return this.exclusive(id, async () => {
+      const t = this.need(id)
+      const r = t.run
+      if (!r?.worktree) throw new UserError('这个任务没有独立的工作树', 'conflict')
+      if (t.status === 'running' || r.request) throw new UserError('任务正在执行，请先停止', 'conflict')
+      // 只删除看板自己建的目录
+      if (!within(r.worktree, this.treeRoot)) throw new UserError('这个目录不是任务看板创建的，不能删除')
+      if (await stat(r.worktree).catch(() => null))
+        await this.git.removeTree(r.worktree).catch((e) => {
+          const m = textOf(e)
+          throw new UserError(/modified or untracked/i.test(m) ? '工作树里还有没提交的改动，请先提交或处理后再删除' : '删除失败：' + m)
+        })
+      r.worktree = undefined
+      pushFeed(r, { at: this.now(), kind: 'other', text: '删除了工作树', detail: `分支 ${r.branch} 仍然保留` })
+      return this.view(this.touch(t))
+    })
+  }
+
+  /* ---------- 完成、归档与撤销 ---------- */
+  private undoable(id: string, change: (t: Task) => void) {
+    this.writable()
+    const t = this.need(id)
+    const before = structuredClone(t)
+    change(t)
+    this.touch(t)
+    for (const [k, u] of this.undos) if (this.now() - u.at > UNDO_FOR) this.undos.delete(k)
+    const token = `${id}:${this.now()}:${this.undos.size}`
+    this.undos.set(token, { at: this.now(), before })
+    return { task: this.view(t), undo: token }
+  }
+  undo(token: string) {
+    const u = this.undos.get(token)
+    this.undos.delete(token)
+    if (!u || this.now() - u.at > UNDO_FOR || this.lives.has(u.before.id)) throw new UserError('已经超过可撤销的时间')
+    this.store.tasks.set(u.before.id, u.before)
+    return { task: this.view(this.touch(u.before)) }
+  }
+  private idle(id: string) {
+    const t = this.need(id)
+    if (t.status === 'running' || this.lives.has(id)) throw new UserError('任务正在执行，请先停止或等待结束', 'conflict')
+  }
+  accept(id: string) {
+    this.idle(id)
+    return this.undoable(id, (t) => {
+      const now = this.now()
+      t.run ??= { branch: t.branch, path: t.path, startedAt: now, now: '', calls: [], feed: [], files: [] }
+      t.run.endedAt ??= now
+      pushFeed(t.run, { at: now, kind: 'done', text: t.run.thread ? '验收通过' : '手动标记完成' })
+      Object.assign(t, { status: 'done', reason: undefined, doneAt: now })
+    })
+  }
+  reopen(id: string) {
+    this.idle(id)
+    return this.undoable(id, (t) => Object.assign(t, { status: 'todo', reason: undefined, doneAt: undefined, run: undefined }))
+  }
+  archive(id: string) {
+    if (this.need(id).status !== 'done') throw new UserError('只有已完成的任务可以归档', 'conflict')
+    return this.undoable(id, (t) => this.slim(t))
+  }
+  /** 归档时精简记录，控制存储占用 */
+  private slim(t: Task) {
+    t.archivedAt = this.now()
+    const r = t.run
+    if (!r) return
+    r.messages = r.messages?.slice(-6).map((m) => ({ ...m, text: cut(m.text, 800) }))
+    r.baseline = undefined
+    r.feed = r.feed.slice(0, 12).map(({ names: _, ...f }) => f)
+    r.files = r.files.slice(0, 50)
+  }
+  restore(id: string) {
+    this.writable()
+    const t = this.need(id)
+    const days = this.store.settings.autoArchiveDays
+    t.archivedAt = undefined
+    // 超过期限的任务从恢复时重新计时，否则会立刻被再次归档
+    if (days && t.doneAt && this.now() - t.doneAt > days * DAY) t.doneAt = this.now()
+    return { task: this.view(this.touch(t)) }
+  }
+  delete(id: string) {
+    return this.exclusive(id, async () => {
+      const t = this.need(id)
+      const live = this.lives.get(id)
+      if (live) await this.halt(t, live)
+      this.store.remove(id)
+      void this.cleanImages(this.imagesOf(t))
+      this.d.post('removed', { id })
+      return null
+    })
+  }
+  private imagesOf(t: Partial<Pick<Task, 'images' | 'accept'>>) {
+    return [...(t.images ?? []), ...(t.accept ?? []).flatMap((a) => a?.images ?? [])]
+  }
+  /** 清理没有任务使用的图片。复制出来的任务、可撤销的旧内容和未提交的表单也算在用 */
+  async cleanImages(only?: string[]) {
+    if (this.store.readOnly || only?.length === 0) return
+    const used = new Set([...this.store.tasks.values(), ...[...this.undos.values()].map((u) => u.before)].flatMap((t) => this.imagesOf(t)))
+    const draft = (this.ui as { modal?: { init?: Partial<TaskInput> & { line?: Check } } } | null)?.modal?.init
+    if (draft) for (const id of this.imagesOf({ images: draft.images, accept: [...(draft.accept ?? []), ...(draft.line ? [draft.line] : [])] })) used.add(id)
+    await this.images.clean(used, only).catch((e) => this.log('清理图片失败：' + textOf(e)))
+  }
+  saveSettings(days: number): Settings {
+    this.writable()
+    if (![0, 3, 7, 30].includes(days)) throw new UserError('不支持的天数', 'invalid_params')
+    this.store.settings = { autoArchiveDays: days }
+    this.store.saveMeta()
+    this.sweep()
+    this.postMeta()
+    return this.store.settings
+  }
+  /** 自动归档 */
+  sweep() {
+    const days = this.store.settings.autoArchiveDays
+    if (!days || this.store.readOnly) return
+    for (const t of this.store.tasks.values()) {
+      if (t.status !== 'done' || t.archivedAt || !t.doneAt || this.now() - t.doneAt <= days * DAY) continue
+      this.slim(t)
+      this.touch(t)
+    }
+  }
+}

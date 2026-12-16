@@ -1,0 +1,113 @@
+// 插件入口：把看板页面和工具提供给 Codex，实际工作交给后台
+import { readFile } from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { READS } from '../shared/methods.ts'
+import { dataDir } from './files.ts'
+import { daemonScript, lines, Wire } from './wire.ts'
+
+const dist = path.dirname(fileURLToPath(import.meta.url))
+const wire = new Wire(dataDir(), daemonScript(dist), APP_VERSION)
+const BOARD = `ui://codex-tasks/board-${APP_VERSION}`
+const VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
+const icon = async () => [{ src: 'data:image/svg+xml;base64,' + (await readFile(path.join(dist, '..', 'assets', 'icon.svg'))).toString('base64'), mimeType: 'image/svg+xml', sizes: ['any'] }]
+
+const call = (description: string) => ({ type: 'object', properties: { method: { type: 'string', description }, params: { type: 'object', additionalProperties: true } }, required: ['method'] })
+const appOnly = { ui: { resourceUri: BOARD, visibility: ['app'] } }
+const tools = async () => [
+  {
+    name: 'open_board', title: '任务看板', icons: await icon(),
+    description: '打开任务看板，查看和管理各个项目的任务。',
+    inputSchema: { type: 'object', properties: {} },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    _meta: { ui: { resourceUri: BOARD }, 'openai/ui': { entrypoints: [{ type: 'global' }] } }
+  },
+  {
+    name: 'create_task', title: '新建任务',
+    description: '在任务看板里新建一项任务。只有用户明确要求时才使用；只有用户要求立即执行时才把 run 设为 true。',
+    inputSchema: {
+      type: 'object', required: ['title'],
+      properties: {
+        title: { type: 'string', description: '任务名称，一句话说明要做什么' },
+        description: { type: 'string', description: '背景和具体要求' },
+        project: { type: 'string', description: '项目名称或目录。用户没有说明时传当前工作目录' },
+        acceptance: { type: 'array', items: { type: 'string' }, description: '验收标准，每条一句' },
+        priority: { type: 'string', enum: ['urgent', 'high', 'normal', 'low'] },
+        start: { type: 'string', description: '开始日期，格式 2026-01-31' },
+        due: { type: 'string', description: '截止日期，格式 2026-01-31' },
+        worktree: { type: 'boolean', description: '是否在独立的 Git 工作树里执行' },
+        run: { type: 'boolean', description: '创建后立即交给 Codex 执行' }
+      }
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
+  },
+  {
+    name: 'list_tasks', title: '查看任务',
+    description: '列出任务看板里的任务和状态。',
+    inputSchema: { type: 'object', properties: { status: { type: 'string', enum: ['todo', 'running', 'pending', 'done'], description: '只看某种状态：未开始、进行中、待处理、已完成' } } },
+    annotations: { readOnlyHint: true, openWorldHint: false }
+  },
+  { name: 'board_read', title: '读取看板', description: '供看板界面读取数据。', inputSchema: call('读取的内容'), annotations: { readOnlyHint: true, openWorldHint: false }, _meta: appOnly },
+  { name: 'board_call', title: '操作看板', description: '供看板界面执行用户的操作。', inputSchema: call('执行的操作'), annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }, _meta: appOnly }
+]
+
+const text = (s: string) => [{ type: 'text', text: s }]
+async function run(name: string, args: Record<string, any>) {
+  if (name === 'open_board') return { content: text('任务看板已打开。') }
+  if (name === 'board_read' || name === 'board_call') {
+    const method = String(args.method ?? '')
+    try {
+      if (name === 'board_read' && !READS.has(method)) throw new Error('不支持的读取 ' + method)
+      return { content: [], structuredContent: { value: await wire.call(method, args.params) } }
+    } catch (e) {
+      const { message, code } = e as Error & { code?: string }
+      return { content: text(message), structuredContent: { error: { message, code } } }
+    }
+  }
+  const method = { create_task: 'tool.create', list_tasks: 'tool.list' }[name]
+  if (!method) throw Object.assign(new Error('没有这个工具 ' + name), { rpc: -32602 })
+  try {
+    const r = await wire.call(method, args)
+    return { content: text(JSON.stringify(r)), structuredContent: r }
+  } catch (e) {
+    return { isError: true, content: text((e as Error).message) }
+  }
+}
+
+const handlers: Record<string, (p: any) => unknown> = {
+  initialize: async (p) => ({
+    protocolVersion: VERSIONS.includes(p?.protocolVersion) ? p.protocolVersion : VERSIONS[0],
+    capabilities: { tools: {}, resources: {} },
+    serverInfo: { name: 'codex-tasks', title: '任务看板', version: APP_VERSION, icons: await icon() }
+  }),
+  ping: () => ({}),
+  'tools/list': async () => ({ tools: await tools() }),
+  'tools/call': (p) => run(p.name, p.arguments ?? {}),
+  'resources/list': () => ({ resources: [{ uri: BOARD, name: '任务看板', mimeType: 'text/html;profile=mcp-app' }] }),
+  'resources/templates/list': () => ({ resourceTemplates: [] }),
+  'resources/read': async (p) => {
+    if (p.uri !== BOARD) throw Object.assign(new Error('没有这个资源'), { rpc: -32002 })
+    return {
+      contents: [{
+        uri: BOARD, mimeType: 'text/html;profile=mcp-app', text: await readFile(path.join(dist, 'board.html'), 'utf8'),
+        _meta: { ui: { prefersBorder: false }, 'openai/ui': { availableDisplayModes: ['fullscreen'], preferredDisplayMode: 'fullscreen' } }
+      }]
+    }
+  }
+}
+const send = (o: unknown) => void process.stdout.write(JSON.stringify(o) + '\n')
+lines(process.stdin, async (m) => {
+  if (m.id === undefined || !m.method) return
+  const fn = Object.hasOwn(handlers, m.method) ? handlers[m.method] : undefined
+  if (!fn) return send({ jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'Method not found' } })
+  try {
+    send({ jsonrpc: '2.0', id: m.id, result: await fn(m.params) })
+  } catch (e) {
+    send({ jsonrpc: '2.0', id: m.id, error: { code: (e as { rpc?: number }).rpc ?? -32603, message: (e as Error).message } })
+  }
+})
+process.stdin.on('end', () => {
+  wire.close()
+  process.exit(0)
+})
+process.stdout.on('error', () => process.exit(0))

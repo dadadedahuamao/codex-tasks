@@ -1,0 +1,121 @@
+// 后台进程：保存任务、执行 Codex。独立于 Codex 运行，空闲且没有人使用时自动退出
+import { execFile } from 'node:child_process'
+import { timingSafeEqual } from 'node:crypto'
+import { appendFile, mkdir, rm, stat } from 'node:fs/promises'
+import { createServer, type Socket } from 'node:net'
+import path from 'node:path'
+import { Feed, makeApi } from './api.ts'
+import { connect } from './codex.ts'
+import { dataDir, fileKV, secret, socketPath } from './files.ts'
+import { Service } from './service.ts'
+import { Store } from './store.ts'
+import { lines } from './wire.ts'
+
+const IDLE = 3e4
+const dir = process.argv[2] || dataDir()
+const logFile = path.join(dir, 'daemon.log')
+const log = (m: string) => void appendFile(logFile, `${new Date().toISOString()} ${m.replace(/\s+/g, ' ').slice(0, 500)}\n`).catch(() => {})
+process.on('uncaughtException', (e) => log('异常：' + (e.stack ?? e.message)))
+process.on('unhandledRejection', (e) => log('异常：' + ((e as Error)?.stack ?? String(e))))
+
+const launch = (url: string) =>
+  new Promise<void>((ok, no) => {
+    const [cmd, ...args] = process.platform === 'win32' ? ['rundll32.exe', 'url.dll,FileProtocolHandler', url] : process.platform === 'darwin' ? ['open', url] : ['xdg-open', url]
+    execFile(cmd!, args, { windowsHide: true }, (e) => (e ? no(new Error('无法打开 Codex 会话')) : ok()))
+  })
+
+await mkdir(dir, { recursive: true })
+if ((await stat(logFile).catch(() => null))?.size! > 1 << 20) await rm(logFile, { force: true })
+const token = Buffer.from(await secret(dir))
+const kv = fileKV(path.join(dir, 'data'))
+const feed = new Feed()
+const store = new Store(kv, log)
+const s = new Service({ store, connect, dir, log, launch, post: (event, payload) => feed.push(event, payload as never) })
+
+let saving: NodeJS.Timeout | undefined
+const api = makeApi(s, feed, (ui) => {
+  clearTimeout(saving)
+  saving = setTimeout(() => void kv.set('ui', ui).catch((e) => log('保存界面状态失败：' + e.message)), 500)
+})
+const sockets = new Set<Socket>()
+let polled = 0
+let idleAt = Date.now()
+let leaving = false
+const quit = async () => {
+  if (leaving) return
+  leaving = true
+  server.close()
+  await s.dispose().catch(() => {})
+  process.exit(0)
+}
+
+// 数据读完之前先占住地址，避免同时启动两个后台
+let ready: Promise<unknown> = Promise.resolve()
+const server = createServer((socket) => {
+  let known = false
+  const send = (o: unknown) => void (!socket.destroyed && socket.write(JSON.stringify(o) + '\n'))
+  socket.on('error', () => {})
+  socket.on('close', () => sockets.delete(socket))
+  lines(socket, async (m) => {
+    if (!known) {
+      const given = Buffer.from(String(m.hello?.token ?? ''))
+      if (given.length !== token.length || !timingSafeEqual(given, token)) return void socket.destroy()
+      known = true
+      sockets.add(socket)
+      return send({ hello: { version: APP_VERSION, busy: s.running > 0 } })
+    }
+    if (m.method === 'quit') {
+      if (s.running) return send({ id: m.id, error: { message: '正在执行任务', code: 'conflict' } })
+      send({ id: m.id, result: null })
+      return void quit()
+    }
+    if (m.method === 'events') polled = Date.now()
+    try {
+      await ready
+      send({ id: m.id, result: (await api(m.method, m.params)) ?? null })
+    } catch (e) {
+      const { code, message } = e as { code?: string; message: string }
+      if (!code) log(`${m.method} 失败：${message}`)
+      send({ id: m.id, error: { message, code: code ?? 'action_failed' } })
+    }
+  })
+})
+server.on('error', (e: NodeJS.ErrnoException) => {
+  // 已经有一个后台在运行
+  if (e.code === 'EADDRINUSE') process.exit(0)
+  log('无法启动：' + e.message)
+  process.exit(1)
+})
+const address = socketPath(dir)
+if (process.platform !== 'win32') {
+  // 上次异常退出留下的地址文件，确认没人使用后删除
+  const { connect: dial } = await import('node:net')
+  const live = await new Promise((ok) => dial(address).on('connect', () => ok(true)).on('error', () => ok(false)))
+  if (live) process.exit(0)
+  await rm(address, { force: true })
+}
+server.listen(address, () => {
+  log(`启动 ${APP_VERSION}`)
+  ready = (async () => {
+    s.ui = await kv.get('ui').catch(() => null)
+    await s.init()
+  })()
+})
+for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, () => void quit())
+
+let tick = 0
+setInterval(() => {
+  tick++
+  // 有人看着看板时勤一些，否则只偶尔核对
+  if (Date.now() - polled < 15e3 || (sockets.size && tick % 8 === 0)) void s.look()
+  if (tick % 900 === 0) {
+    s.sweep()
+    void s.cleanImages()
+  }
+  if (store.lastError) {
+    store.retry()
+    if (tick % 15 === 0) feed.push('notice', `任务没有保存成功：${store.lastError}`)
+  }
+  if (sockets.size || s.running) idleAt = Date.now()
+  else if (Date.now() - idleAt > IDLE) void quit()
+}, 4000)

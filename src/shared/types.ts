@@ -12,7 +12,7 @@ export type Access = 'ask' | 'auto' | 'full'
 export interface Check { text: string; done: boolean; images?: string[] }
 export interface FeedItem { at: number; kind: FeedKind; text: string; detail?: string; names?: string[]; n?: number }
 /** 会话里的一条内容。连续的同类操作合并成一条 tool */
-export interface Msg { role: 'user' | 'agent' | 'tool' | 'error'; text: string; kind?: FeedKind }
+export interface Msg { role: 'user' | 'agent' | 'tool' | 'error'; text: string; kind?: FeedKind; n?: number }
 /** 非 Git 目录没有行数，add、del 为 -1 */
 export interface FileChange { path: string; add: number; del: number }
 
@@ -56,6 +56,10 @@ export interface Run {
   outside?: boolean
   /** 已经处理到的轮次，用来发现在 Codex 里新开始的对话 */
   turn?: string
+  /** 回复已经排队，等打开着会话的 Codex 处理 */
+  queued?: number
+  /** 停止时 Codex 还没有看到的补充要求，下次继续时一并发送 */
+  unsent?: string[]
 }
 
 export interface Task {
