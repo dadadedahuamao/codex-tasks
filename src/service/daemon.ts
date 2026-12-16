@@ -6,13 +6,18 @@ import { createServer, type Socket } from 'node:net'
 import path from 'node:path'
 import { Feed, makeApi } from './api.ts'
 import { connect } from './codex.ts'
-import { dataDir, fileKV, secret, socketPath } from './files.ts'
+import { dataDir, fileKV, homeOf, secret, socketPath } from './files.ts'
 import { Service } from './service.ts'
 import { Store } from './store.ts'
 import { lines } from './wire.ts'
 
 const IDLE = 3e4
-const dir = process.argv[2] || dataDir()
+const home = homeOf(process.argv[1] ?? '')
+if (home) process.env.CODEX_HOME ||= home
+const args = process.argv.slice(2)
+/** 用户自己在终端里启动，一直运行，关闭 Codex 后任务也会继续 */
+const stay = args.includes('--stay')
+const dir = args.find((a) => !a.startsWith('--')) || dataDir()
 const logFile = path.join(dir, 'daemon.log')
 const log = (m: string) => void appendFile(logFile, `${new Date().toISOString()} ${m.replace(/\s+/g, ' ').slice(0, 500)}\n`).catch(() => {})
 process.on('uncaughtException', (e) => log('异常：' + (e.stack ?? e.message)))
@@ -82,7 +87,10 @@ const server = createServer((socket) => {
 })
 server.on('error', (e: NodeJS.ErrnoException) => {
   // 已经有一个后台在运行
-  if (e.code === 'EADDRINUSE') process.exit(0)
+  if (e.code === 'EADDRINUSE') {
+    if (stay) console.log('看板的后台已经在运行。请先关闭 Codex，约半分钟后再启动。')
+    process.exit(0)
+  }
   log('无法启动：' + e.message)
   process.exit(1)
 })
@@ -95,10 +103,11 @@ if (process.platform !== 'win32') {
   await rm(address, { force: true })
 }
 server.listen(address, () => {
-  log(`启动 ${APP_VERSION}`)
+  log(`启动 ${APP_VERSION}，进程 ${process.pid}`)
+  if (stay) console.log('看板的后台已启动。关闭 Codex 后任务会继续执行，按 Ctrl + C 停止。')
   ready = (async () => {
     s.ui = await kv.get('ui').catch(() => null)
-    await s.init()
+    await s.init(args.includes('--resume'))
   })()
 })
 for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, () => void quit())
@@ -116,6 +125,6 @@ setInterval(() => {
     store.retry()
     if (tick % 15 === 0) feed.push('notice', `任务没有保存成功：${store.lastError}`)
   }
-  if (sockets.size || s.running) idleAt = Date.now()
+  if (stay || sockets.size || s.running) idleAt = Date.now()
   else if (Date.now() - idleAt > IDLE) void quit()
 }, 4000)

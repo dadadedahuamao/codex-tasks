@@ -3,7 +3,8 @@
     "codex-tasks": {
       "command": "node",
       "args": ["./dist/server.mjs"],
-      "cwd": "."
+      "cwd": ".",
+      "env_vars": ["CODEX_HOME", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]
     }
   }
 }

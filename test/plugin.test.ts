@@ -1,7 +1,7 @@
 // 用构建产物跑通插件入口、后台和测试用的 Codex。先执行 npm run build
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -77,4 +77,26 @@ test('插件入口、后台和执行', { skip: !existsSync(path.join(plugin, 'di
   await until(async () => (t = (await read(c, 'snapshot')).value.tasks[0]).status === 'pending', 15e3)
   assert.equal(t.reason, 'review')
   assert.match((await c.tool('create_task', { title: 'x', project: '没有的项目' })).content[0].text, /请指定项目/)
+})
+
+test('后台随会话一起被结束时，其他会话接管并接着执行', { skip: !existsSync(path.join(plugin, 'dist/server.mjs')) && '还没有构建' }, async () => {
+  const home = temp()
+  const env = { CODEX_TASKS_HOME: home, CODEX_TASKS_CODEX: path.join(root, 'test/codex.mjs'), FAKE_ROOT: repo(), FAKE_STATE: path.join(home, 'threads.json') }
+  const a = client(env)
+  const b = client(env)
+  const snap = async () => (await b.tool('board_read', { method: 'snapshot', params: {} })).structuredContent?.value
+  const pids = () => [...readFileSync(path.join(home, 'daemon.log'), 'utf8').matchAll(/进程 (\d+)/g)].map((m) => Number(m[1]))
+  await snap()
+  // 第一轮要很久，接管后的一轮很快结束
+  assert.ok(!(await a.tool('create_task', { title: '慢任务', description: '慢慢做', project: '商城', run: true })).isError)
+  await until(async () => /step/.test((await snap()).tasks[0].run.now), 15e3)
+  await wait(500)
+  a.close()
+  process.kill(pids()[0]!, 'SIGKILL')
+  await until(() => pids().length > 1, 15e3)
+  let t: any
+  await until(async () => (t = (await snap())?.tasks[0])?.status === 'pending' && t.reason === 'review', 20e3)
+  assert.equal(pids().length, 2)
+  const d = (await b.tool('board_read', { method: 'detail', params: { id: t.id } })).structuredContent.value
+  assert.ok(d.feed.some((f: any) => f.text === '自动接着执行'), JSON.stringify(d.feed))
 })

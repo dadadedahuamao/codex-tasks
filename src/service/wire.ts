@@ -43,6 +43,10 @@ export class Wire {
   private ready?: Promise<{ socket: Socket; hello: Hello }>
   private waits = new Map<number, { ok: (v: any) => void; no: (e: Error) => void }>()
   private id = 0
+  private closed = false
+  /** 后台最近一次意外退出的时间 */
+  private lostAt = 0
+  private resume = false
   constructor(dir: string, script: string, version: string) {
     this.dir = dir
     this.script = script
@@ -53,6 +57,7 @@ export class Wire {
     return this.send(socket, method, params)
   }
   close() {
+    this.closed = true
     void this.ready?.then((l) => l.socket.destroy(), () => {})
   }
   private send(socket: Socket, method: string, params: unknown) {
@@ -77,14 +82,26 @@ export class Wire {
       for (let i = 0; i < 50 && (await this.reach(true)); i++) await pause(100)
     }
     await mkdir(this.dir, { recursive: true })
-    // 脱离 Codex 独立运行，关闭看板或 Codex 后任务继续执行
-    spawn(process.execPath, [this.script, this.dir], { detached: true, stdio: 'ignore', windowsHide: true, cwd: this.dir }).on('error', () => {}).unref()
+    spawn(process.execPath, [this.script, this.dir, ...(this.resume ? ['--resume'] : [])], { detached: true, stdio: 'ignore', windowsHide: true, cwd: this.dir }).on('error', () => {}).unref()
     for (let i = 0; i < 100; i++) {
       await pause(50 + i * 2)
       const l = await this.reach()
       if (l) return l
     }
     throw failure({ message: '任务看板的后台没有启动成功', code: 'unavailable' })
+  }
+  /**
+   * Codex 关闭会话时，会连同由这个会话启动的后台一起结束。还开着的会话在这里接管，并接着执行被打断的任务。
+   * 稍等一下再接管：整个 Codex 正在退出时，这个进程也很快会结束
+   */
+  private async takeOver() {
+    // 接连退出时不再自动接管，等用户操作
+    if (this.closed || Date.now() - this.lostAt < 3e4) return
+    this.lostAt = Date.now()
+    this.resume = true
+    await pause(800 + Math.random() * 400)
+    if (!this.closed) await this.link().catch(() => {})
+    this.resume = false
   }
   private async reach(probe = false) {
     const token = await secret(this.dir)
@@ -99,6 +116,7 @@ export class Wire {
           this.ready = undefined
           for (const w of this.waits.values()) w.no(failure({ message: '任务看板的后台没有响应', code: 'unavailable' }))
           this.waits.clear()
+          void this.takeOver()
         }, () => {})
       })
       socket.on('connect', () => {

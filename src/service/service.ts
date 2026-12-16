@@ -120,11 +120,12 @@ export class Service {
     return this.lives.size + this.busy.size
   }
 
-  async init() {
+  /** resume 表示接管意外退出的后台，接着执行被打断的任务 */
+  async init(resume = false) {
     await this.store.load()
     this.sweep()
     for (const t of this.store.tasks.values())
-      if (!t.archivedAt && t.run && !t.run.outside && (t.status === 'running' || t.run.request)) void this.recover(t)
+      if (!t.archivedAt && t.run && !t.run.outside && (t.status === 'running' || t.run.request)) void this.recover(t, resume)
   }
   async dispose() {
     clearTimeout(this.resting)
@@ -596,7 +597,7 @@ export class Service {
       return this.view(t)
     })
   }
-  async reply(id: string, text: string) {
+  async reply(id: string, text: string, as = '你回复了 Codex') {
     const msg = String(text ?? '').trim().slice(0, 1e4)
     if (!msg) throw new UserError('请填写内容', 'invalid_params')
     return this.exclusive(id, async () => {
@@ -632,7 +633,7 @@ export class Service {
         await link.call('thread/resume', { threadId: r.thread, excludeTurns: true, model: t.model ?? null, ...POLICY[t.access] })
         r.now = '正在处理你的回复'
         // 先记录再开始，新的内容才会排在后面
-        record('你回复了 Codex')
+        record(as)
         try {
           await this.begin(t, r, link, this.input([...(r.unsent ?? []), msg].join('\n\n')))
           r.unsent = undefined
@@ -667,14 +668,16 @@ export class Service {
 
   /* ---------- 在 Codex 里继续的会话 ---------- */
   /** 后台重启后，核对中断时正在进行的任务 */
-  private async recover(t: Task) {
+  private async recover(t: Task, resume: boolean) {
     const r = t.run!
     r.request = undefined
     const turn = r.thread && (await this.latest(r.thread).catch(() => undefined))
     if (t.run !== r || this.lives.has(t.id)) return
-    if (turn && turn.id === r.turn && turn.completedAt) return this.finish(t, turn)
-    this.pend(t, 'lost', '执行途中任务看板的后台退出了，Codex 没有做完。会话仍然保留，可以继续。', { kind: 'fail', text: '执行中断' })
+    if (turn && turn.id === r.turn && turn.completedAt && turn.status !== 'interrupted') return this.finish(t, turn)
+    this.pend(t, 'lost', 'Codex 关闭时任务还没有做完。会话仍然保留，可以继续。', { kind: 'fail', text: '执行中断' })
     void this.collect(t)
+    if (resume && r.thread)
+      await this.reply(t.id, '刚才的执行被打断了。请先检查已经完成的部分，再接着完成任务。', '自动接着执行').catch((e) => this.log('自动继续失败：' + textOf(e)))
   }
   private async latest(thread: string): Promise<Any> {
     return (await this.read('thread/turns/list', { threadId: thread, limit: 1, sortDirection: 'desc', itemsView: 'full' })).data[0]

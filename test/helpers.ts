@@ -40,7 +40,7 @@ export function memory(data = new Map<string, unknown>()): KV & { data: Map<stri
   }
 }
 /** 每个测试使用独立的数据目录和仓库 */
-export async function setup(o: { kv?: ReturnType<typeof memory>; world?: any; dir?: string; now?: number } = {}) {
+export async function setup(o: { kv?: ReturnType<typeof memory>; world?: any; dir?: string; now?: number; resume?: boolean } = {}) {
   const kv = o.kv ?? memory()
   const dir = o.dir ?? temp()
   const world = o.world ?? new World(repo())
@@ -49,7 +49,7 @@ export async function setup(o: { kv?: ReturnType<typeof memory>; world?: any; di
   const links: string[] = []
   const store = new Store(kv)
   const s = new Service({ store, dir, connect: connectTo(world), pace: 0.02, now: () => clock.t, post: (e, p) => posts.push([e, p]), launch: async (u) => void links.push(u) })
-  await s.init()
+  await s.init(o.resume)
   await s.refresh()
   const input = (v: Partial<TaskInput> = {}): TaskInput => ({
     title: '修复分页', desc: '第二页重复', accept: [{ text: '翻页不重复', done: false }], projectId: 'p1', workspaceId: world.root, access: 'ask', priority: 'normal', worktree: false, ...v

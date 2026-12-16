@@ -4,7 +4,7 @@ import path from 'node:path'
 import { test } from 'node:test'
 import type { Task, TaskView } from '../src/shared/types.ts'
 import { Feed } from '../src/service/api.ts'
-import { fileKV, secret, socketPath } from '../src/service/files.ts'
+import { fileKV, homeOf, secret, socketPath } from '../src/service/files.ts'
 import * as git from '../src/service/git.ts'
 import { Images } from '../src/service/images.ts'
 import { Store } from '../src/service/store.ts'
@@ -126,4 +126,10 @@ test('Git：变更排除启动前的改动，列出工作树', async () => {
 
 test('版本比较', () => {
   assert.ok(newer('0.2.0', '0.1.9') && newer('1.0.0', '0.9.9') && !newer('0.1.0', '0.1.0') && !newer('0.1.0', '0.2.0'))
+})
+
+test('从插件位置推算 Codex 目录', () => {
+  assert.equal(homeOf('D:\\cx\\plugins\\cache\\codex-tasks\\codex-tasks\\0.1.0\\dist'), 'D:\\cx')
+  assert.equal(homeOf('/home/a/.codex/plugins/cache/codex-tasks/codex-tasks/0.1.0/dist'), '/home/a/.codex')
+  assert.equal(homeOf('/src/codex-tasks/plugins/codex-tasks/dist'), undefined)
 })

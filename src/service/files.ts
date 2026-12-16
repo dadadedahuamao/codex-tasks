@@ -5,6 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import type { KV } from './store.ts'
 
+/** Codex 不会把 CODEX_HOME 传给插件。插件装在 <Codex 目录>/plugins/cache/ 下，可以从自己的位置推算 */
+export const homeOf = (script: string) => /^(.+)[\\/]plugins[\\/]cache[\\/]/.exec(script)?.[1]
 export const codexHome = () => process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 /** 任务、图片和工作树都放在这里，卸载或升级插件时不受影响 */
 export const dataDir = () => process.env.CODEX_TASKS_HOME || path.join(codexHome(), 'codex-tasks')

@@ -33,6 +33,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+var homeOf = (script) => /^(.+)[\\/]plugins[\\/]cache[\\/]/.exec(script)?.[1];
 var codexHome = () => process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
 var dataDir = () => process.env.CODEX_TASKS_HOME || path.join(codexHome(), "codex-tasks");
 var socketPath = (dir2) => {
@@ -103,15 +104,15 @@ __export(git_exports, {
 import { execFile } from "node:child_process";
 import { mkdir as mkdir2, readFile as readFile2, stat } from "node:fs/promises";
 import path2 from "node:path";
-var run = (cwd, args, timeout = 1e4) => new Promise(
+var run = (cwd, args2, timeout = 1e4) => new Promise(
   (ok, no) => execFile(
     "git",
-    ["-c", "core.quotepath=off", "-c", "core.longpaths=true", ...args],
+    ["-c", "core.quotepath=off", "-c", "core.longpaths=true", ...args2],
     { cwd, windowsHide: true, timeout, maxBuffer: 8 << 20, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } },
     (e, out, err) => e ? no(new Error(err.trim() || e.message)) : ok(out)
   )
 );
-var git = (cwd, ...args) => run(cwd, ["--no-optional-locks", ...args]);
+var git = (cwd, ...args2) => run(cwd, ["--no-optional-locks", ...args2]);
 var MAX = 200;
 async function lineCount(file) {
   try {
@@ -576,11 +577,12 @@ var Service = class {
   get running() {
     return this.lives.size + this.busy.size;
   }
-  async init() {
+  /** resume 表示接管意外退出的后台，接着执行被打断的任务 */
+  async init(resume = false) {
     await this.store.load();
     this.sweep();
     for (const t of this.store.tasks.values())
-      if (!t.archivedAt && t.run && !t.run.outside && (t.status === "running" || t.run.request)) void this.recover(t);
+      if (!t.archivedAt && t.run && !t.run.outside && (t.status === "running" || t.run.request)) void this.recover(t, resume);
   }
   async dispose() {
     clearTimeout(this.resting);
@@ -1035,7 +1037,7 @@ var Service = class {
       return this.view(t);
     });
   }
-  async reply(id, text) {
+  async reply(id, text, as = "你回复了 Codex") {
     const msg = String(text ?? "").trim().slice(0, 1e4);
     if (!msg) throw new UserError("请填写内容", "invalid_params");
     return this.exclusive(id, async () => {
@@ -1070,7 +1072,7 @@ var Service = class {
         link = await this.d.connect(await stat3(r.path).then(() => r.path, () => void 0));
         await link.call("thread/resume", { threadId: r.thread, excludeTurns: true, model: t.model ?? null, ...POLICY[t.access] });
         r.now = "正在处理你的回复";
-        record("你回复了 Codex");
+        record(as);
         try {
           await this.begin(t, r, link, this.input([...r.unsent ?? [], msg].join("\n\n")));
           r.unsent = void 0;
@@ -1104,14 +1106,16 @@ var Service = class {
   }
   /* ---------- 在 Codex 里继续的会话 ---------- */
   /** 后台重启后，核对中断时正在进行的任务 */
-  async recover(t) {
+  async recover(t, resume) {
     const r = t.run;
     r.request = void 0;
     const turn = r.thread && await this.latest(r.thread).catch(() => void 0);
     if (t.run !== r || this.lives.has(t.id)) return;
-    if (turn && turn.id === r.turn && turn.completedAt) return this.finish(t, turn);
-    this.pend(t, "lost", "执行途中任务看板的后台退出了，Codex 没有做完。会话仍然保留，可以继续。", { kind: "fail", text: "执行中断" });
+    if (turn && turn.id === r.turn && turn.completedAt && turn.status !== "interrupted") return this.finish(t, turn);
+    this.pend(t, "lost", "Codex 关闭时任务还没有做完。会话仍然保留，可以继续。", { kind: "fail", text: "执行中断" });
     void this.collect(t);
+    if (resume && r.thread)
+      await this.reply(t.id, "刚才的执行被打断了。请先检查已经完成的部分，再接着完成任务。", "自动接着执行").catch((e) => this.log("自动继续失败：" + textOf(e)));
   }
   async latest(thread) {
     return (await this.read("thread/turns/list", { threadId: thread, limit: 1, sortDirection: "desc", itemsView: "full" })).data[0];
@@ -1771,7 +1775,11 @@ function lines(s2, fn) {
 
 // src/service/daemon.ts
 var IDLE = 3e4;
-var dir = process.argv[2] || dataDir();
+var home = homeOf(process.argv[1] ?? "");
+if (home) process.env.CODEX_HOME ||= home;
+var args = process.argv.slice(2);
+var stay = args.includes("--stay");
+var dir = args.find((a) => !a.startsWith("--")) || dataDir();
 var logFile = path6.join(dir, "daemon.log");
 var log = (m) => void appendFile(logFile, `${(/* @__PURE__ */ new Date()).toISOString()} ${m.replace(/\s+/g, " ").slice(0, 500)}
 `).catch(() => {
@@ -1779,8 +1787,8 @@ var log = (m) => void appendFile(logFile, `${(/* @__PURE__ */ new Date()).toISOS
 process.on("uncaughtException", (e) => log("异常：" + (e.stack ?? e.message)));
 process.on("unhandledRejection", (e) => log("异常：" + (e?.stack ?? String(e))));
 var launch = (url) => new Promise((ok, no) => {
-  const [cmd, ...args] = process.platform === "win32" ? ["rundll32.exe", "url.dll,FileProtocolHandler", url] : process.platform === "darwin" ? ["open", url] : ["xdg-open", url];
-  execFile2(cmd, args, { windowsHide: true }, (e) => e ? no(new Error("无法打开 Codex 会话")) : ok());
+  const [cmd, ...args2] = process.platform === "win32" ? ["rundll32.exe", "url.dll,FileProtocolHandler", url] : process.platform === "darwin" ? ["open", url] : ["xdg-open", url];
+  execFile2(cmd, args2, { windowsHide: true }, (e) => e ? no(new Error("无法打开 Codex 会话")) : ok());
 });
 await mkdir4(dir, { recursive: true });
 if ((await stat5(logFile).catch(() => null))?.size > 1 << 20) await rm3(logFile, { force: true });
@@ -1838,7 +1846,10 @@ var server = createServer((socket) => {
   });
 });
 server.on("error", (e) => {
-  if (e.code === "EADDRINUSE") process.exit(0);
+  if (e.code === "EADDRINUSE") {
+    if (stay) console.log("看板的后台已经在运行。请先关闭 Codex，约半分钟后再启动。");
+    process.exit(0);
+  }
   log("无法启动：" + e.message);
   process.exit(1);
 });
@@ -1850,10 +1861,11 @@ if (process.platform !== "win32") {
   await rm3(address, { force: true });
 }
 server.listen(address, () => {
-  log(`启动 ${"0.1.0"}`);
+  log(`启动 ${"0.1.0"}，进程 ${process.pid}`);
+  if (stay) console.log("看板的后台已启动。关闭 Codex 后任务会继续执行，按 Ctrl + C 停止。");
   ready = (async () => {
     s.ui = await kv.get("ui").catch(() => null);
-    await s.init();
+    await s.init(args.includes("--resume"));
   })();
 });
 for (const sig2 of ["SIGINT", "SIGTERM"]) process.on(sig2, () => void quit());
@@ -1869,6 +1881,6 @@ setInterval(() => {
     store.retry();
     if (tick % 15 === 0) feed.push("notice", `任务没有保存成功：${store.lastError}`);
   }
-  if (sockets.size || s.running) idleAt = Date.now();
+  if (stay || sockets.size || s.running) idleAt = Date.now();
   else if (Date.now() - idleAt > IDLE) void quit();
 }, 4e3);

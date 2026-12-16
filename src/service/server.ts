@@ -3,10 +3,12 @@ import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { READS } from '../shared/methods.ts'
-import { dataDir } from './files.ts'
+import { dataDir, homeOf } from './files.ts'
 import { daemonScript, lines, Wire } from './wire.ts'
 
 const dist = path.dirname(fileURLToPath(import.meta.url))
+const home = homeOf(dist)
+if (home) process.env.CODEX_HOME ||= home
 const wire = new Wire(dataDir(), daemonScript(dist), APP_VERSION)
 const BOARD = `ui://codex-tasks/board-${APP_VERSION}`
 const VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']

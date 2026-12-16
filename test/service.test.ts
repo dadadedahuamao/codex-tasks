@@ -188,6 +188,17 @@ test('后台重启后核对中断的任务', async () => {
   await until(() => b.task(t.id).reason === 'review')
 })
 
+test('接管意外退出的后台时自动接着执行', async () => {
+  const a = await setup()
+  const t = await a.go('慢慢做')
+  await until(() => /step/.test(t.run!.now))
+  await a.s.dispose()
+  const b = await setup({ kv: memory(a.kv.data), world: a.world, dir: a.dir, resume: true })
+  await until(() => b.task(t.id).reason === 'review')
+  assert.ok(b.task(t.id).run!.feed.some((f) => f.text === '自动接着执行'))
+  assert.equal(b.sent('turn/start').length, 2)
+})
+
 test('启动失败时留在未开始，并收回刚建的工作树', async () => {
   const { s, input, world, dir } = await setup()
   world.fail = { 'turn/start': 'boom' }

@@ -11,6 +11,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+var homeOf = (script) => /^(.+)[\\/]plugins[\\/]cache[\\/]/.exec(script)?.[1];
 var codexHome = () => process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
 var dataDir = () => process.env.CODEX_TASKS_HOME || path.join(codexHome(), "codex-tasks");
 var socketPath = (dir) => {
@@ -72,6 +73,10 @@ var Wire = class {
   ready;
   waits = /* @__PURE__ */ new Map();
   id = 0;
+  closed = false;
+  /** 后台最近一次意外退出的时间 */
+  lostAt = 0;
+  resume = false;
   constructor(dir, script, version) {
     this.dir = dir;
     this.script = script;
@@ -82,6 +87,7 @@ var Wire = class {
     return this.send(socket, method, params);
   }
   close() {
+    this.closed = true;
     void this.ready?.then((l) => l.socket.destroy(), () => {
     });
   }
@@ -107,7 +113,7 @@ var Wire = class {
       for (let i = 0; i < 50 && await this.reach(true); i++) await pause2(100);
     }
     await mkdir2(this.dir, { recursive: true });
-    spawn(process.execPath, [this.script, this.dir], { detached: true, stdio: "ignore", windowsHide: true, cwd: this.dir }).on("error", () => {
+    spawn(process.execPath, [this.script, this.dir, ...this.resume ? ["--resume"] : []], { detached: true, stdio: "ignore", windowsHide: true, cwd: this.dir }).on("error", () => {
     }).unref();
     for (let i = 0; i < 100; i++) {
       await pause2(50 + i * 2);
@@ -115,6 +121,19 @@ var Wire = class {
       if (l) return l;
     }
     throw failure({ message: "任务看板的后台没有启动成功", code: "unavailable" });
+  }
+  /**
+   * Codex 关闭会话时，会连同由这个会话启动的后台一起结束。还开着的会话在这里接管，并接着执行被打断的任务。
+   * 稍等一下再接管：整个 Codex 正在退出时，这个进程也很快会结束
+   */
+  async takeOver() {
+    if (this.closed || Date.now() - this.lostAt < 3e4) return;
+    this.lostAt = Date.now();
+    this.resume = true;
+    await pause2(800 + Math.random() * 400);
+    if (!this.closed) await this.link().catch(() => {
+    });
+    this.resume = false;
   }
   async reach(probe = false) {
     const token = await secret(this.dir);
@@ -129,6 +148,7 @@ var Wire = class {
           this.ready = void 0;
           for (const w of this.waits.values()) w.no(failure({ message: "任务看板的后台没有响应", code: "unavailable" }));
           this.waits.clear();
+          void this.takeOver();
         }, () => {
         });
       });
@@ -154,6 +174,8 @@ var daemonScript = (dist2) => path2.join(dist2, "daemon.mjs");
 
 // src/service/server.ts
 var dist = path3.dirname(fileURLToPath(import.meta.url));
+var home = homeOf(dist);
+if (home) process.env.CODEX_HOME ||= home;
 var wire = new Wire(dataDir(), daemonScript(dist), "0.1.0");
 var BOARD = `ui://codex-tasks/board-${"0.1.0"}`;
 var VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
