@@ -65,7 +65,7 @@ export async function locate(env = process.env): Promise<string[] | undefined> {
 }
 
 /** 任务自己的会话里不需要再加载看板插件 */
-const ARGS = ['app-server', '-c', 'plugins."codex-tasks@codex-tasks".enabled=false']
+const ARGS = ['app-server', '-c', 'plugins.codex-tasks@codex-tasks.enabled=false']
 const TIMEOUT = 6e4
 
 export const connect: Connect = async (cwd) => {

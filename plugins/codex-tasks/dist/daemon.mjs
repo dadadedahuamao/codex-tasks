@@ -1501,7 +1501,7 @@ async function locate(env = process.env) {
   }
   return void 0;
 }
-var ARGS = ["app-server", "-c", 'plugins."codex-tasks@codex-tasks".enabled=false'];
+var ARGS = ["app-server", "-c", "plugins.codex-tasks@codex-tasks.enabled=false"];
 var TIMEOUT = 6e4;
 var connect = async (cwd) => {
   const cmd = await locate();
