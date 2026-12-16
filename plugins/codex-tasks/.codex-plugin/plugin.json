@@ -8,7 +8,7 @@
   "interface": {
     "displayName": "任务看板",
     "shortDescription": "把各个项目的任务交给 Codex，集中跟进",
-    "longDescription": "在一个看板里创建任务、选择项目和模型，交给 Codex 执行。执行过程、需要你批准的操作和提出的问题都集中显示，可以直接答复；做完后查看文件变更并验收。关闭看板或 Codex，任务仍会继续执行。",
+    "longDescription": "在一个看板里创建任务、选择项目和模型，交给 Codex 执行。执行过程、需要你批准的操作和提出的问题都集中显示，可以直接答复；做完后查看文件变更并验收。关闭看板页面不影响正在执行的任务。",
     "developerName": "dadadedahuamao",
     "category": "Developer Tools",
     "capabilities": ["Interactive", "Read", "Write"],
