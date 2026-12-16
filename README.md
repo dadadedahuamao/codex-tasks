@@ -1,90 +1,275 @@
-# Codex 任务看板
+<div align="center">
+  <img src="plugins/codex-tasks/assets/logo.svg" width="72" height="72" alt="Codex Tasks Logo" />
+  <h1>Codex Tasks（任务看板）</h1>
+  <p><strong>面向 OpenAI Codex 桌面端的跨项目任务看板插件</strong></p>
+  <p>Codex 原生双皮肤 MCP App、三视图与拖拽流转、模型与推理强度、3 档权限审批、粘贴图片与验收标准、Git Worktree 隔离、单实例自动接管后台与常驻模式</p>
+  <p>
+    <a href="https://github.com/dadadedahuamao/codex-tasks"><img src="https://img.shields.io/badge/Version-v1.0.0-2563eb" height="20" alt="Version v1.0.0" /></a>
+    <img src="https://img.shields.io/badge/Codex-Desktop%20MCP%20App-0f172a" height="20" alt="Codex Desktop MCP App" />
+    <img src="https://img.shields.io/badge/Node.js-%3E%3D20-339933" height="20" alt="Node.js >= 20" />
+    <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-475569" height="20" alt="Platform" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-All%20Rights%20Reserved-d97706" height="20" alt="License All Rights Reserved" /></a>
+  </p>
+  <p>
+    <a href="#界面预览">界面预览</a> |
+    <a href="#主要功能">主要功能</a> |
+    <a href="#权限体系与后台机制">权限与后台</a> |
+    <a href="#mcp-工具与自然语言协作">MCP 工具</a> |
+    <a href="#安装升级与卸载">安装与卸载</a> |
+    <a href="#配置快捷键与数据说明">配置与数据</a> |
+    <a href="#开发与测试">开发与测试</a> |
+    <a href="#更新日志">更新日志</a>
+  </p>
+</div>
 
-Codex 桌面端插件。把各个项目的任务放在一个看板里，交给 Codex 执行，需要你决定的事会集中到「待处理」。
+<p align="center">
+  <img src="docs/prototype/screens/board.png" alt="Codex Tasks 任务看板主界面" width="100%" />
+</p>
 
-![看板](docs/prototype/screens/board.png)
+> 原生嵌入 OpenAI Codex 桌面端的 MCP App 任务看板：把各个项目的需求写成任务交给 Codex 执行，将命令授权、交互式提问、文件变更与结果验收集中在一块看板里处理，关闭看板页面不影响正在执行的任务，所有数据仅保存在本机 `~/.codex/codex-tasks`。
 
-## 能做什么
+---
 
-- 新建任务：写清要做什么和验收标准，选择项目、工作目录、模型、推理强度和权限，可以粘贴图片
-- 执行：每个任务对应一个 Codex 会话，可以在当前目录或新建的 Git 工作树里执行
-- 处理：授权、回答提问、验收、退回修改，都可以在看板里完成
-- 会话：查看执行动态和文件变更，直接回复 Codex，或在 Codex 里打开原会话
-- 整理：看板、列表、时间线三种视图，支持搜索、筛选、归档和撤销
+## 界面预览
 
-也可以在 Codex 对话里说「在任务看板里新建一个任务」。
+<table>
+  <tr>
+    <th width="50%">深色主题与执行动态详情抽屉</th>
+    <th width="50%">新建任务：模型、推理强度、权限与粘贴图片</th>
+  </tr>
+  <tr>
+    <td>
+      <img src="docs/prototype/screens/detail-dark.png" alt="深色主题执行动态详情抽屉" width="100%" />
+      <p>自动跟随 Codex 桌面端浅色/深色皮肤；右侧详情抽屉实时展示耗时、12 分钟工具调用节奏柱图、会话预览与聚合后的操作动态流。</p>
+    </td>
+    <td>
+      <img src="docs/prototype/screens/new-task.png" alt="新建任务表单弹窗" width="100%" />
+      <p>填写名称、描述与多条验收标准，支持直接粘贴图片，一站式配置项目、工作目录 / 新建独立 Git 工作树、模型、推理强度、3 档权限、优先级与排期。</p>
+    </td>
+  </tr>
+  <tr>
+    <th>交互式提问与选项答复</th>
+    <th>命令授权请求卡片</th>
+  </tr>
+  <tr>
+    <td>
+      <img src="docs/prototype/screens/question.png" alt="Codex 提问交互卡片" width="100%" />
+      <p>当 Codex 需要确认方案或存在多选项决策时，任务自动归入「待处理」，可在看板详情页直接点选推荐选项或输入自定义答复并提交。</p>
+    </td>
+    <td>
+      <img src="docs/prototype/screens/permission.png" alt="命令授权请求详情" width="100%" />
+      <p>触发审批权限时高亮展示具体命令与工作目录，支持直接在看板点击「允许一次 / 这次会话都允许 / 拒绝」，无需切换回原对话窗口。</p>
+    </td>
+  </tr>
+  <tr>
+    <th>Git 文件变更增量行数统计</th>
+    <th>列表分组视图</th>
+  </tr>
+  <tr>
+    <td>
+      <img src="docs/prototype/screens/files.png" alt="Git 文件变更统计" width="100%" />
+      <p>基于任务启动前的 Git 基线精确统计本次任务改动的文件路径与 <code>+新增 / -删除</code> 行数，自动排除启动前已有的工作区未提交改动。</p>
+    </td>
+    <td>
+      <img src="docs/prototype/screens/list.png" alt="列表分组视图" width="100%" />
+      <p>按「待处理 → 进行中 → 未开始 → 已完成」分组表格呈现任务编号、项目、分支/工作树、优先级与更新时间，行尾提供一键执行与处理入口。</p>
+    </td>
+  </tr>
+  <tr>
+    <th>周时间线排期视图</th>
+    <th>归档抽屉与自动归档策略</th>
+  </tr>
+  <tr>
+    <td>
+      <img src="docs/prototype/screens/timeline.png" alt="周时间线排期视图" width="100%" />
+      <p>按周一至周日甘特条直观展示已排期任务的起止跨度与当日当前时刻竖线，支持上一周、下一周翻页与一键回到本周。</p>
+    </td>
+    <td>
+      <img src="docs/prototype/screens/archive.png" alt="归档列表与自动归档" width="100%" />
+      <p>已完成任务默认 7 天后自动归档（可设为 3 / 7 / 30 天或关闭），归档抽屉支持按日期检索与一键恢复；验收、重开与归档支持 30 秒内撤销。</p>
+    </td>
+  </tr>
+</table>
 
-## 安装
+<details>
+<summary><strong>点击展开查看：内置关于与 GitHub 问题反馈界面</strong></summary>
+<p align="center">
+  <img src="docs/prototype/screens/feedback.png" alt="问题与建议反馈弹窗" width="90%" />
+</p>
+</details>
 
-需要 Codex 桌面端、Node.js 20 以上和 Git，`node` 要能在终端里直接运行。插件引用的是克隆得到的目录，安装后请保留它。
+---
+
+## 主要功能
+
+- **三种视图与拖拽流转**：提供 **看板**（四列拖拽流转：未开始 / 进行中 / 待处理 / 已完成 + 未开始列快速新建）、**列表**（按待处理优先分组表格）与 **时间线**（周排期甘特条）三种视图；支持关键词高亮搜索与项目、状态、优先级、更新时间多维筛选。
+- **精细化任务配置与图片附件**：新建或编辑任务时可配置项目、执行目录 / 独立 Git Worktree、模型、动态推理强度（无 / 最低 / 低 / 中 / 高 / 超高 / 最高 / 极高）、3 档审批权限、优先级、区间排期与多条验收标准；任务描述与每条验收标准均支持直接粘贴图片（前端自动压缩、支持大图灯箱预览）。
+- **独立 Git Worktree 与并发预警**：支持在当前工作目录、已有工作树或新建独立 Git 工作树中执行，避免污染主分支；若同一目录已有其他非隔离任务正在运行，启动确认弹窗会主动提示并发冲突风险；完成后支持一键「删除工作树」清理目录并保留分支。
+- **会话同步、看板直答与原会话联动**：每个任务对应一个独立的 `codex app-server` 会话，执行中支持在看板内实时插话补充要求，停下后自动按完成标记精准区分「交付待验收」「等你确认」「等你授权」「未报告完成」「执行失败」「已停止」「执行已中断」；支持在 Codex 中打开原会话继续工作，后台会定时识别在 Codex 里继续的新一轮进度并同步回看板。
+- **右下角「随心输入」自动避让**：看板页面上的「随心输入」由 Codex 桌面端自带；无论你将其展开为输入框还是在上方拖动条菜单中最小化为悬浮球，看板都会自动检测遮挡区域并让出底部操作区位置。
+- **内置关于与 GitHub Issue 反馈**：点击顶栏「任务看板 ⌄」可进入「关于任务看板」「问题与建议」与「GitHub 仓库」，内置报告问题 / 功能建议 / 使用咨询三类 Markdown 模板，自动预填跳转 GitHub Issues（超长正文自动提供预览与一键复制）。
+
+---
+
+## 权限体系与后台机制
+
+### 3 档权限控制
+
+| 权限选项 | 内部值 | 含义与边界 |
+| --- | --- | --- |
+| **请求批准**（默认） | `ask` | 超出项目目录或需要联网时，先来询问并由你在看板或会话中审批 |
+| **替我审批** | `auto` | 同样的范围，由 Codex 自动审核安全操作，拿不准的才来问你 |
+| **完全访问** | `full` | 不经询问即可改动任何文件、访问网络（勾选时界面展示醒目风险提示） |
+
+### 单实例后台、自动接管与常驻模式
+
+- **单实例后台管道**：Codex 每个会话都会启动一个插件入口进程（`server.mjs`），所有进程通过带口令校验的本地管道统一连接到单个后台守护进程（`daemon.mjs`），集中调度各任务的 `codex app-server` 与本地数据。
+- **避免嵌套加载**：通过看板启动的任务会话会自动停用本插件，防止任务里的 Codex 再次加载看板。
+- **关闭会话或 Codex 时**：
+  - **还有其他会话加载着插件**：另一会话会自动接管后台并续跑被打断的任务（30 秒内连续异常退出则停止自动接管，防止死循环）。
+  - **整个 Codex 都关闭了**：任务停下并移入「待处理」，已写入的代码改动全部保留，下次打开看板点击「继续会话」即可接着执行。
+- **独立常驻模式（关闭 Codex 后继续跑任务）**：先在终端运行以下命令并保持窗口打开，看板会自动复用该常驻后台：
+  ```powershell
+  npm run serve
+  ```
+
+---
+
+## MCP 工具与自然语言协作
+
+除了通过侧栏打开可视化看板，你也可以在 Codex 任意对话中直接说「打开任务看板」「把刚才讨论的内容整理成一项任务」「看看有哪些任务等我处理」。插件通过 `plugins/codex-tasks/.mcp.json` 注册了以下核心工具：
+
+| 工具名 | 只读 | 说明 |
+| --- | --- | --- |
+| `open_board` | 是 | 打开全屏任务看板 MCP App（声明全局侧栏入口 `_meta["openai/ui"].entrypoints = [{ type: "global" }]`） |
+| `create_task` | 否 | 根据自然语言创建任务，支持传入 `title`、`description`、`project`、`acceptance`、`priority`、`start`、`due`、`worktree`、`run`（仅明确要求立即执行时设为 `true`） |
+| `list_tasks` | 是 | 列出任务看板中的任务和状态，支持按 `status`（`todo` / `running` / `pending` / `done`）筛选 |
+| `board_read` / `board_call` | 只读 / 写入 | 仅看板 UI 可见（`visibility: ['app']`）的内部数据读写通道 |
+
+---
+
+## 安装、升级与卸载
+
+> **环境要求**：需要 **OpenAI Codex 桌面端**、**Node.js 20+**（`node` 须可在终端直接运行）与 **Git**。插件引用的是克隆得到的本地目录，安装后请保留该目录；仓库已包含预构建产物，安装无需先执行 `npm install`。
+
+### 方式一：发给 Agent 自动安装（推荐）
+
+将下面这段提示发给 Codex 或其他可执行本地命令的 Agent：
+
+> 请帮我安装 Codex Tasks 插件：https://github.com/dadadedahuamao/codex-tasks 。先阅读 README，克隆仓库到一个长期保留的本地目录（不要放在临时目录），然后在仓库目录执行 `npm run setup`。安装完成后核对输出结果，并提醒我重启 Codex（或在「插件 -> 管理」中重新开关启用）。
+
+### 方式二：命令行手动安装
 
 ```powershell
 git clone https://github.com/dadadedahuamao/codex-tasks.git
-```
-
-在克隆得到的目录里执行：
-
-```powershell
+cd codex-tasks
 npm run setup
 ```
 
-装好后重启 Codex，在侧栏的「更多」里打开「任务看板」。不想重启时，在「插件」页的「管理」里把它关掉再打开，入口也会出现。在「更多」的「自定义边栏」里勾选后，入口会一直显示在侧栏。
+`scripts/setup.mjs` 会自动定位本机 Codex 桌面端自带的 `codex` 可执行文件（即使终端未配置 `codex` 到 `PATH` 也可直接运行），并将当前目录注册为本地插件市场并安装 `codex-tasks@codex-tasks`。
 
-升级时拉取最新代码，再执行一次这条命令。
+### 打开入口与固定侧栏
 
-卸载：
+- 安装完成后**重启 Codex 桌面端**，在左侧栏的 **「更多」** 中即可打开 **「任务看板」**。
+- 不想重启时，前往 **「插件」->「管理」** 将其关闭再重新打开，入口也会立即出现。
+- 在 **「更多」->「自定义边栏」** 中勾选 **「任务看板」** 后，入口会常驻显示在主侧栏中。
 
-```powershell
-npm run setup -- --remove
-```
+### 升级与卸载
 
-任务数据在 `~/.codex/codex-tasks`，卸载和升级都不会删除。
+- **升级**：在仓库目录执行 `git pull` 拉取最新代码，然后再次运行 `npm run setup`。
+- **卸载**：
+  ```powershell
+  npm run setup -- --remove
+  ```
+  卸载与升级**均不会删除** `~/.codex/codex-tasks` 中的任务数据与图片。
 
-## 使用说明
+---
 
-**关闭会话或 Codex 时，执行中的任务会怎样**
+## 配置、快捷键与数据说明
 
-Codex 关闭一个会话时，会结束由它启动的插件进程。
+<details>
+<summary><strong>展开查看内置设置、快捷键、环境变量与本机数据存储说明</strong></summary>
 
-- 还有其他会话加载着插件：自动接管，被打断的任务会接着执行
-- 整个 Codex 都关闭了：任务停下并移到「待处理」，下次打开看板点「继续会话」即可，已经完成的改动都在
+### 内置设置
 
-希望关闭 Codex 后任务也继续执行，先在终端里运行下面的命令，并保持窗口打开。看板会自动使用它：
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| 自动归档周期 (`autoArchiveDays`) | `完成 7 天后` | 在归档抽屉「设置」中切换：完成 `3 天` / `7 天` / `30 天` 后自动归档，或 `从不自动归档`（`0`） |
+| 新建任务偏好记忆 | 自动记忆 | 自动记住上次使用的工作区、模型、推理强度、权限与是否新建工作树 |
 
-```powershell
-npm run serve
-```
+### 快捷键一览
 
-**右下角的输入框**
+| 快捷键 | 作用域 | 说明 |
+| --- | --- | --- |
+| `/` | 看板内 | 聚焦顶部搜索框 |
+| `N` | 看板内 | 快速打开「新建任务」弹窗 |
+| `Esc` | 看板内 | 清空搜索框，或逐层关闭最上层浮层 / 抽屉 / 弹窗 / 灯箱 |
+| `Ctrl+V`（macOS：`Cmd+V`） | 新建/编辑弹窗 | 在任务描述或验收标准中粘贴图片附件 |
+| `Enter` / `Shift+Enter` | 会话弹窗 | 发送消息 / 换行 |
+| `←` / `→` | 图片大图灯箱 | 切换上一张 / 下一张图片 |
 
-看板页面上的「随心输入」是 Codex 自带的，插件不能改变它的默认状态。把鼠标移到输入框上方的拖动条，在菜单里选择最小化，它会收成一个悬浮球，点击后展开，Codex 会记住这个选择。看板会按两种状态自动让出位置。
+### 环境变量与数据目录
 
-**权限**
-
-| 选项 | 含义 |
+| 名称 / 路径 | 说明 |
 | --- | --- |
-| 请求批准 | 超出项目目录或需要联网时先问你 |
-| 替我审批 | 同样的范围，由 Codex 自动审核，拿不准才问你 |
-| 完全访问 | 不经询问就能改动任何文件、访问网络 |
+| `CODEX_TASKS_HOME`（开发/测试） | 自定义任务数据存储根目录（Codex 启动插件时不传入此变量，默认根据安装位置自动推算至 `~/.codex/codex-tasks`） |
+| `CODEX_TASKS_CODEX`（开发/测试） | 显式指定 `codex` 可执行文件或模拟脚本路径 |
+| `~/.codex/codex-tasks/` | 本机任务数据、归档分块、图片附件、独立工作树与后台口令存储目录（每个任务单文件先写临时文件再原子替换；卸载与升级均保留） |
 
-## 开发
+</details>
+
+---
+
+## 开发与测试
 
 ```powershell
 npm install
+npm run check
 ```
 
 | 命令 | 作用 |
 | --- | --- |
-| `npm run dev` | 构建并在浏览器里预览，使用真实的 Codex，任务数据放在 `.demo` |
-| `npm run build` | 构建插件到 `plugins/codex-tasks/dist` |
-| `npm run prototype` | 生成原型 `docs/prototype/Codex-Tasks.html` |
-| `npm run check` | 构建、类型检查和测试 |
+| `npm run setup` | 安装或升级 Codex 插件（无需先运行 `npm install`） |
+| `npm run setup -- --remove` | 卸载插件（保留任务数据） |
+| `npm run serve` | 启动独立常驻后台守护进程（关闭 Codex 后任务继续执行） |
+| `npm run dev` | 构建并在浏览器预览，使用真实 Codex，任务数据隔离在 `.demo/` |
+| `npm run build` | 构建单文件界面与后台产物到 `plugins/codex-tasks/dist/` |
+| `npm run prototype` | 生成 52 场景单文件交互原型 `docs/prototype/Codex-Tasks.html` |
+| `npm run typecheck` | TypeScript 类型检查（`tsc --noEmit`） |
+| `npm test` | 运行离线单元测试（通过 `test/codex.mjs` 模拟 Codex，不联网） |
+| `npm run check` | 一键完成类型检查、构建与全部单元测试 |
 
-插件直接从仓库安装，所以 `dist` 需要一起提交。结构和设计取舍见 [docs/设计说明.md](docs/设计说明.md)。
+> 插件直接从仓库安装，`plugins/codex-tasks/dist/` 产物需要随仓库一并提交。
 
-## 许可
+- 架构与设计取舍：[docs/设计说明.md](docs/设计说明.md)
+- 交互原型：[docs/prototype/Codex-Tasks.html](docs/prototype/Codex-Tasks.html)
+- 第三方开源组件：Preact（MIT）、Lucide（ISC）、Geist（OFL-1.1），许可全文随产物附带于 `plugins/codex-tasks/dist/LICENSES.txt`。
 
-本项目采用 **All Rights Reserved（保留所有权利 / 源码可见）** 许可，不是开源软件，详见 [LICENSE](LICENSE)。
+---
 
-- **允许**：个人非商业目的查看源码，以及按原样下载、安装和使用官方未修改版本。
-- **禁止**：未经作者事先书面授权，禁止任何形式的修改、二次开发、衍生作品制作、再分发及商业使用。
+## 更新日志
+
+### v1.0.0
+
+**核心发布**
+- **完整插件架构与任务闭环**：交付 Codex 桌面端 MCP App 看板、单实例后台守护进程、`codex app-server` 执行调度、三视图（看板/列表/时间线）、模型与推理强度、3 档审批权限、图片附件、Git Worktree 隔离与文件变更增量统计。
+- **会话接管与常驻模式**：支持多会话自动接管后台、独立常驻服务（`npm run serve`）、右下角悬浮输入框自动避让，以及执行任务时自动停用本插件避免嵌套加载。
+- **安装卸载与入口打磨**：提供一键 `npm run setup` / `--remove` 安装卸载脚本（自动探测 Codex 桌面端内置程序），优化侧栏图标与界面样式。
+- **关于弹窗与 GitHub 反馈闭环**：接入标题下拉菜单、关于页、三分类 GitHub Issue 预填与超长复制引导，确立源码可见（All Rights Reserved）许可条款。
+
+---
+
+## 同系列插件
+
+- **[Codex Tasks](https://github.com/dadadedahuamao/codex-tasks)**：面向 OpenAI Codex 桌面端的跨项目任务看板（当前项目）
+- **[Orca Tasks](https://github.com/dadadedahuamao/orca-tasks)**：面向 Orca 桌面端的跨项目任务看板
+- **[Agy Tasks](https://github.com/dadadedahuamao/agy-tasks)**：面向 Antigravity 客户端与 `agy` 命令行的双端任务看板
+
+---
+
+## 许可协议与链接
+
+- **许可协议**：本项目采用 **All Rights Reserved（保留所有权利 / 源码可见）** 协议，非开源软件，详见 [LICENSE](LICENSE)。
+  - **允许**：个人非商业目的查看源码，以及按原样下载、安装和使用官方未修改版本。
+  - **禁止**：未经作者事先书面授权，禁止任何形式的修改、二次开发、衍生作品制作、再分发及商业使用。
+- **问题反馈**：[GitHub Issues](https://github.com/dadadedahuamao/codex-tasks/issues)（也可在插件顶栏「任务看板 ⌄ -> 问题与建议」直接预填提交）
