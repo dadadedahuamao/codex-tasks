@@ -9,6 +9,7 @@
     "build": "node scripts/build.mjs",
     "prototype": "node scripts/build.mjs --prototype",
     "dev": "node scripts/build.mjs && node scripts/dev.mjs",
+    "setup": "node scripts/setup.mjs",
     "serve": "node plugins/codex-tasks/dist/daemon.mjs --stay",
     "typecheck": "tsc --noEmit",
     "test": "node --test --experimental-strip-types \"test/*.test.ts\"",

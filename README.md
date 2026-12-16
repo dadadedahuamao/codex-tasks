@@ -16,7 +16,7 @@ Codex 桌面端插件。把各个项目的任务放在一个看板里，交给 C
 
 ## 安装
 
-需要 Codex 桌面端、Node.js 20 以上和 Git，`node` 要能在终端里直接运行。
+需要 Codex 桌面端、Node.js 20 以上和 Git，`node` 要能在终端里直接运行。插件引用的是克隆得到的目录，安装后请保留它。
 
 ```powershell
 git clone https://github.com/dadadedahuamao/codex-tasks.git
@@ -25,19 +25,15 @@ git clone https://github.com/dadadedahuamao/codex-tasks.git
 在克隆得到的目录里执行：
 
 ```powershell
-codex plugin marketplace add .
+npm run setup
 ```
 
-```powershell
-codex plugin add codex-tasks@codex-tasks
-```
-
-重启 Codex 后打开「任务看板」。升级时拉取最新代码，再执行一次最后一条命令。
+重启 Codex 后打开「任务看板」。升级时拉取最新代码，再执行一次这条命令。
 
 卸载：
 
 ```powershell
-codex plugin remove codex-tasks@codex-tasks
+npm run setup -- --remove
 ```
 
 任务数据在 `~/.codex/codex-tasks`，卸载和升级都不会删除。
