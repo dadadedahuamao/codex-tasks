@@ -176,8 +176,8 @@ var daemonScript = (dist2) => path2.join(dist2, "daemon.mjs");
 var dist = path3.dirname(fileURLToPath(import.meta.url));
 var home = homeOf(dist);
 if (home) process.env.CODEX_HOME ||= home;
-var wire = new Wire(dataDir(), daemonScript(dist), "0.1.0");
-var BOARD = `ui://codex-tasks/board-${"0.1.0"}`;
+var wire = new Wire(dataDir(), daemonScript(dist), "1.0.0");
+var BOARD = `ui://codex-tasks/board-${"1.0.0"}`;
 var VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 var icon = async () => [{ src: "data:image/svg+xml;base64," + (await readFile2(path3.join(dist, "..", "assets", "icon.svg"))).toString("base64"), mimeType: "image/svg+xml", sizes: ["any"] }];
 var call = (description) => ({ type: "object", properties: { method: { type: "string", description }, params: { type: "object", additionalProperties: true } }, required: ["method"] });
@@ -249,7 +249,7 @@ var handlers = {
   initialize: async (p) => ({
     protocolVersion: VERSIONS.includes(p?.protocolVersion) ? p.protocolVersion : VERSIONS[0],
     capabilities: { tools: {}, resources: {} },
-    serverInfo: { name: "codex-tasks", title: "任务看板", version: "0.1.0", icons: await icon() }
+    serverInfo: { name: "codex-tasks", title: "任务看板", version: "1.0.0", icons: await icon() }
   }),
   ping: () => ({}),
   "tools/list": async () => ({ tools: await tools() }),

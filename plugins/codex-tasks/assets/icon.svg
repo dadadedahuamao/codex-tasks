@@ -1,1 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="M8.5 8v8M12 8v4.5M15.5 8v6"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="160" height="160" fill="none" stroke="#393c3f" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <style>@media (prefers-color-scheme: dark) { svg { stroke: #e6e6e6 } }</style>
+  <rect x="4.5" y="4.5" width="23" height="23" rx="5"/>
+  <path d="M10 11v10m6-10v6m6-6v8"/>
+</svg>

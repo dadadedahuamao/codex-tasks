@@ -1,9 +1,9 @@
-// 筛选、快速新建与任务操作菜单
-import { useRef, useState } from 'preact/hooks'
+// 筛选与任务操作菜单
+import { useState } from 'preact/hooks'
 import type { TaskView } from '../shared/types.ts'
 import type { Actions, PopState } from './app.tsx'
-import { Icon, MI, Pop, Prio, PRIORITIES, ProjectPicker, STATUS_IDS, STATUS } from './base.tsx'
-import { db, wsIn } from './env.ts'
+import { Icon, MI, Pop, Prio, PRIORITIES, STATUS_IDS, STATUS } from './base.tsx'
+import { db } from './env.ts'
 import { blank, type ConfirmType, inputOf } from './forms.tsx'
 import type { Filter } from './views.tsx'
 
@@ -79,47 +79,6 @@ export function FilterPop({ f, setF, p, x }: FilterProps) {
         <button class="btn sm" onClick={x.closePop}>
           完成
         </button>
-      </div>
-    </Pop>
-  )
-}
-export function QuickPop({ p, x }: { p: PopState; x: Actions }) {
-  const [v, set] = useState(blank)
-  const [bad, setBad] = useState(false)
-  const ref = useRef<HTMLInputElement>(null)
-  const go = () => {
-    if (v.title.trim()) return x.save({ ...v, title: v.title.trim() })
-    setBad(true)
-    ref.current!.focus()
-  }
-  return (
-    <Pop anchor={p.anchor} width={308} align="end" label="快速新建" onClose={x.closePop}>
-      <div style={{ padding: '9px 9px 6px' }}>
-        <input
-          ref={ref}
-          class={'inp' + (bad ? ' bad' : '')}
-          placeholder="任务名称"
-          aria-label="任务名称"
-          maxLength={120}
-          value={v.title}
-          onInput={(e) => {
-            setBad(false)
-            set({ ...v, title: e.currentTarget.value })
-          }}
-          onKeyDown={(e) => e.key === 'Enter' && !e.isComposing && go()}
-        />
-        <div style={{ margin: '8px 0 12px' }}>
-          <ProjectPicker value={v.projectId} onChange={(id) => set({ ...v, projectId: id, workspaceId: wsIn(id) })} />
-        </div>
-        <div style={{ display: 'flex', gap: '8px' }}>
-          <button class="btn ghost" style={{ padding: '0 8px' }} onClick={() => x.modal({ type: 'new', init: v })}>
-            完整表单
-          </button>
-          <span class="grow" />
-          <button class="btn primary" disabled={x.busy} onClick={go}>
-            创建任务
-          </button>
-        </div>
       </div>
     </Pop>
   )
@@ -215,13 +174,3 @@ export function TaskMenu({ t, p, x }: { t: TaskView; p: PopState; x: Actions }) 
     </Pop>
   )
 }
-export const MorePop = ({ p, x }: { p: PopState; x: Actions }) => (
-  <Pop anchor={p.anchor} width={180} align="end" label="更多" onClose={x.closePop}>
-    <MI icon="settings-2" onClick={() => x.modal({ type: 'policy' })}>
-      归档设置
-    </MI>
-    <MI icon="info" onClick={() => x.modal({ type: 'about' })}>
-      关于任务看板
-    </MI>
-  </Pop>
-)

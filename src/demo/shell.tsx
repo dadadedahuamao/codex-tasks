@@ -1,3 +1,4 @@
+declare const APP_LOGO: string
 // 原型用的 Codex 窗口外壳：左侧边栏、标题栏和悬浮输入框。插件产物不包含它
 import type { ComponentChildren } from 'preact'
 import { useEffect, useRef } from 'preact/hooks'
@@ -32,7 +33,7 @@ export function Shell({ chat, setChat, onCover, children }: { chat: Chat; setCha
         </div>
         {NAV.map(([icon, name]) => (
           <div class={'cw-nav' + (name === '任务看板' ? ' on' : '')}>
-            <Icon n={icon} />
+            {name === '任务看板' ? <img width="16" height="16" src={APP_LOGO} alt="" /> : <Icon n={icon} />}
             {name}
           </div>
         ))}

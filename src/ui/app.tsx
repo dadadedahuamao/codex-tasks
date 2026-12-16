@@ -1,3 +1,4 @@
+import { Help } from './help.tsx'
 // 应用根组件：载入数据、接收推送、执行操作、保存界面状态
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
 import type { Decision, Meta, Snapshot, Status, Task, TaskInput, TaskView } from '../shared/types.ts'
@@ -6,8 +7,8 @@ import { type Anchor, Icon, rectOf, surfaceOpen } from './base.tsx'
 import { Archive, Drawer, type Tab, useDetail } from './drawer.tsx'
 import { type Api, db, env } from './env.ts'
 import { bindImages } from './images.tsx'
-import { About, ChatModal, Confirm, CONFIRM, type ConfirmType, type Draft, Policy, Reject, RunModal, TaskForm } from './forms.tsx'
-import { FilterPop, MorePop, PrioPop, ProjectPop, QuickPop, TaskMenu } from './menus.tsx'
+import { ChatModal, Confirm, CONFIRM, type ConfirmType, type Draft, Policy, Reject, RunModal, TaskForm } from './forms.tsx'
+import { FilterPop, PrioPop, ProjectPop, TaskMenu } from './menus.tsx'
 import { Board, EMPTY, type Filter, List, matches, Timeline } from './views.tsx'
 
 export type ModalState =
@@ -15,9 +16,9 @@ export type ModalState =
   | { type: 'edit'; id: string; init?: Partial<Draft> }
   | { type: 'reject'; id: string; text?: string }
   | { type: 'run' | 'chat' | ConfirmType; id: string }
-  | { type: 'policy' | 'about' }
+  | { type: 'policy' | 'about' | 'feedback' }
 export interface PopState {
-  type: 'project' | 'filter' | 'quick' | 'menu' | 'priority' | 'more'
+  type: 'project' | 'filter' | 'menu' | 'priority' | 'more'
   anchor: Anchor
   id?: string
   inDrawer?: boolean
@@ -208,7 +209,7 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
   }, [])
 
   // 看板打开期间可能在 Codex 里添加了项目，新建时重新读取
-  const creating = modal?.type === 'new' || pop?.type === 'quick'
+  const creating = modal?.type === 'new'
   useEffect(() => {
     if (creating && restored.current) void load(true)
   }, [creating])
@@ -447,9 +448,8 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
   const extra = f.status.length + f.priority.length + (f.updated ? 1 : 0)
   const pName = f.project.length ? (db.projects.find((p) => p.id === f.project[0])?.name ?? '项目已移除') : '全部项目'
   const nTodo = live.filter((t) => t.status === 'todo').length
-  // Codex 已经在顶部显示了「任务看板」，这里直接说明当前进展
   const headline =
-    phase === 'loading' ? '' : phase === 'slow' ? '正在读取任务' : broken ? '后台未连接' : !live.length ? '还没有任务' : waits.length ? `${waits.length} 项任务等你处理` : nRun ? `${nRun} 项任务正在执行` : '当前没有任务在执行'
+    phase === 'loading' ? '' : phase === 'slow' ? '正在读取任务' : broken ? '后台未连接' : !live.length ? '' : waits.length ? `${waits.length} 项任务等你处理` : nRun ? `${nRun} 项任务正在执行` : '当前没有任务在执行'
   const summary = readOnly
     ? '数据来自更新版本的插件，当前只能查看'
     : phase !== 'ready' || !live.length
@@ -533,7 +533,7 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
       return (
         <>
           {bar()}
-          {view === 'board' && <Board list={list} f={f} sel={drawer} x={x} dragging={dragging} />}
+          {view === 'board' && <Board list={list} f={f} sel={drawer} x={x} dragging={dragging} locked={locked} />}
           {view === 'list' && <List list={list} f={f} x={x} />}
           {view === 'timeline' && <Timeline list={list} week={week} x={x} />}
         </>
@@ -563,16 +563,30 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
     <div class={'ot' + width} ref={root} style={room}>
       <div class="main">
         <header class="top">
-          <div class="grow">
-            <h1>{waits.length ? <button onClick={() => (waits.length === 1 ? x.open(waits[0]!.id) : setF({ status: ['pending'] }))}>{headline}</button> : headline}</h1>
-            {summary && <div class="sum">{summary}</div>}
+          <div class="grow" data-k="more">
+            <div class="ttl">
+              <h1>任务看板</h1>
+              <button class="help-trigger" aria-label="更多选项" aria-haspopup="menu" aria-expanded={pop?.type === 'more'}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault()
+                    e.currentTarget.click()
+                  }
+                }}
+                onClick={(e) => setPop({ type: 'more', anchor: e.currentTarget.closest('.grow')!.getBoundingClientRect() })}>
+                <Icon n="chevron-down" />
+              </button>
+            </div>
+            {(headline || summary) && (
+              <div class="sum">
+                {waits.length ? <button onClick={() => (waits.length === 1 ? x.open(waits[0]!.id) : setF({ status: ['pending'] }))}>{headline}</button> : headline}
+                {summary && (headline ? ' · ' + summary : summary)}
+              </div>
+            )}
           </div>
           <button class="btn ghost" onClick={() => setDrawer('archive')}>
             <Icon n="archive" s />
             <span>归档</span>
-          </button>
-          <button class="ib" data-k="more" aria-label="更多" aria-haspopup="menu" title="更多" onClick={(e) => setPop({ type: 'more', anchor: rectOf(e) })}>
-            <Icon n="ellipsis" />
           </button>
           <button class="btn primary" disabled={locked && phase !== 'loading' && phase !== 'slow'} onClick={create}>
             <Icon n="plus" s />
@@ -598,12 +612,10 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
       {t && confirmType && <Confirm type={confirmType} t={t} x={x} />}
       {t && modal?.type === 'reject' && <Reject t={t} text={modal.text} x={x} />}
       {t && modal?.type === 'chat' && <ChatModal t={t} d={detail} x={x} />}
-      {modal?.type === 'about' && <About x={x} />}
+      <Help openLink={api.openLink} x={x} modal={modal} pop={pop} say={say} />
       {modal?.type === 'policy' && <Policy x={x} />}
       {pop?.type === 'project' && <ProjectPop f={f} setF={setF} p={pop} all={live} x={x} />}
-      {pop?.type === 'more' && <MorePop p={pop} x={x} />}
       {pop?.type === 'filter' && <FilterPop f={f} setF={setF} p={pop} x={x} />}
-      {pop?.type === 'quick' && <QuickPop p={pop} x={x} />}
       {pt && pop?.type === 'menu' && <TaskMenu t={pt} p={pop} x={x} />}
       {pt && pop?.type === 'priority' && <PrioPop key="prio" t={pt} p={pop} x={x} />}
       {toast && (

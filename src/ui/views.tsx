@@ -147,7 +147,7 @@ function Card({ t, q, sel, x }: { t: TaskView; q: string; sel: boolean; x: Actio
 }
 const EMPTY_TEXT: Record<S, string> = { todo: '还没有待启动的任务', running: '没有正在执行的任务', pending: '没有需要你处理的事', done: '完成的任务会出现在这里' }
 
-export function Board({ list, f, sel, x, dragging }: { list: TaskView[]; f: Filter; sel: string | null; x: Actions; dragging: TaskView | null }) {
+export function Board({ list, f, sel, x, dragging, locked }: { list: TaskView[]; f: Filter; sel: string | null; x: Actions; dragging: TaskView | null; locked?: boolean }) {
   const [over, setOver] = useState<S | null>(null)
   return (
     <div class="board">
@@ -178,7 +178,7 @@ export function Board({ list, f, sel, x, dragging }: { list: TaskView[]; f: Filt
               <span class="num">{items.length}</span>
               <span class="grow" />
               {s === 'todo' && (
-                <button class="ib sm" aria-label="快速新建" title="快速新建" onClick={(e) => x.pop({ type: 'quick', anchor: rectOf(e) })}>
+                <button class="ib sm" aria-label="新建任务" title="新建任务" disabled={locked} onClick={() => !locked && x.modal({ type: 'new' })}>
                   <Icon n="plus" />
                 </button>
               )}

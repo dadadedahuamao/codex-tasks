@@ -104,6 +104,7 @@ export async function open(version: string): Promise<Api> {
   document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && later(0))
 
   return {
+    openLink: (url) => host.ask('ui/open-link', { url }, 4000).then(r => !r?.isError, () => false),
     async request(name, input) {
       if (name === 'task.open') {
         const { url } = await call(name, input)

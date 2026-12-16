@@ -2,6 +2,7 @@
 import type { Access, Meta, Prefer, TaskView, Workspace } from '../shared/types.ts'
 
 export interface Api {
+  openLink?(url: string): Promise<boolean>
   request(name: string, input?: unknown): Promise<any>
   on(event: string, handler: (payload: any) => void): () => void
   /** 在 Codex 里打开文件。客户端不支持时没有这个方法 */
