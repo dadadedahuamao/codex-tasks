@@ -1,0 +1,51 @@
+html, body, #app { height: 100%; margin: 0; overflow: hidden; }
+.pt { height: 100%; display: flex; flex-direction: column; background: #e4e4e4; font: 13px/1.5 "Segoe UI", "Microsoft YaHei UI", sans-serif; }
+.pt.bare .pt-bar { display: none; }
+.pt-bar { flex: none; display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 16px; background: #fff; color: #222; border-bottom: 1px solid #ddd; }
+.pt-bar span { color: #777; }
+.pt-bar i { flex: 1; }
+.pt-bar button, .pt-bar select { height: 28px; padding: 0 10px; border: 1px solid #d5d5d5; border-radius: 7px; background: #fff; color: #222; font: inherit; cursor: pointer; display: inline-flex; align-items: center; }
+.pt-bar svg { width: 15px; height: 15px; }
+.pt-bar select { width: 210px; }
+.pt-win { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
+.pt:not(.bare) .pt-win { padding: 14px; }
+.pt:not(.bare) .cw { border-radius: 12px; overflow: hidden; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.1), 0 24px 60px -20px rgba(0, 0, 0, 0.35); }
+.pt.small .cw { width: 860px; max-width: 100%; justify-self: center; }
+.dark .pt { background: #000; }
+
+.cw { display: flex; min-height: 0; background: #f4f4f4; color: #1a1a1a; }
+.dark .cw { background: #202020; color: #e6e6e6; }
+.pt svg.i { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.cw-side { flex: none; width: 216px; padding: 14px 10px; box-sizing: border-box; }
+.cw-brand { display: flex; align-items: center; gap: 4px; padding: 4px 9px 12px; font-size: 16px; font-weight: 600; }
+.cw-brand span { flex: 1; }
+.cw-brand svg.i { opacity: 0.6; }
+.cw-side p { margin: 18px 9px 5px; font-size: 12px; opacity: 0.55; }
+.cw-nav { display: flex; align-items: center; gap: 9px; height: 31px; padding: 0 9px; border-radius: 8px; }
+.cw-nav svg.i { opacity: 0.75; }
+.cw-nav.on { background: rgba(0, 0, 0, 0.07); }
+.dark .cw-nav.on { background: rgba(255, 255, 255, 0.09); }
+.cw-main { flex: 1; min-width: 0; display: flex; flex-direction: column; background: #fff; border-left: 1px solid rgba(0, 0, 0, 0.08); }
+.dark .cw-main { background: #181818; border-color: rgba(255, 255, 255, 0.07); }
+.cw-title { flex: none; height: 44px; padding: 0 20px; line-height: 44px; font-weight: 500; border-bottom: 1px solid rgba(0, 0, 0, 0.07); }
+.dark .cw-title { border-color: rgba(255, 255, 255, 0.07); }
+.cw-app { flex: 1; min-height: 0; position: relative; }
+
+.cw-chat { position: absolute; z-index: 50; right: 14px; bottom: 14px; width: 356px; max-width: calc(100% - 28px); box-sizing: border-box; border-radius: 20px; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.1), 0 10px 32px -8px rgba(0, 0, 0, 0.22); display: flex; flex-direction: column; }
+.cw-ball { all: unset; position: absolute; z-index: 50; right: 14px; bottom: 14px; width: 36px; height: 36px; display: grid; place-items: center; border-radius: 50%; cursor: pointer; background: #fff; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.1), 0 6px 18px -4px rgba(0, 0, 0, 0.25); }
+.cw-ball:hover { background: #f3f3f3; }
+.dark .cw-ball { background: #333; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 8px 20px -4px rgba(0, 0, 0, 0.6); }
+.cw-fold { all: unset; position: absolute; left: 50%; top: -11px; transform: translateX(-50%); width: 34px; height: 18px; border-radius: 9px; display: grid; place-items: center; cursor: pointer; opacity: 0; background: inherit; box-shadow: 0 0 0 1px rgba(128, 128, 128, 0.3); }
+.cw-chat:hover .cw-fold { opacity: 1; }
+.cw-chat.open { height: min(480px, calc(100% - 28px)); }
+.dark .cw-chat { background: #2d2d2d; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 14px 36px -8px rgba(0, 0, 0, 0.6); }
+.cw-chat .h { display: flex; justify-content: space-between; padding: 12px 14px 0 16px; opacity: 0.7; }
+.cw-chat .h button { all: unset; cursor: pointer; }
+.cw-chat .e { flex: 1; display: grid; place-items: center; font-size: 15px; }
+.cw-chat .r { display: flex; align-items: center; gap: 10px; height: 48px; padding: 0 9px 0 14px; cursor: text; }
+.cw-chat.open .r { border-top: 1px solid rgba(128, 128, 128, 0.18); }
+.cw-chat .r span { flex: 1; opacity: 0.5; }
+.cw-chat .r i { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: #2f7cf6; color: #fff; opacity: 0.45; }
+
+.pt.small .cw-side { display: none; }
+@media (max-width: 1000px) { .pt.bare .cw-side { display: none; } }
