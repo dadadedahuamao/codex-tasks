@@ -54,7 +54,11 @@ export function makeApi(s: Service, feed: Feed, saveUi: (ui: unknown) => void = 
       saveUi(p)
       return null
     },
-    'settings.save': (p) => s.saveSettings(p.autoArchiveDays),
+    'settings.save': (p) =>
+      s.saveSettings({
+        ...(typeof p.autoArchiveDays === 'number' ? { autoArchiveDays: p.autoArchiveDays } : {}),
+        ...(typeof p.archiveChatWithTask === 'boolean' ? { archiveChatWithTask: p.archiveChatWithTask } : {})
+      }),
     'task.save': (p) => s.save(p as TaskInput),
     'task.patch': (p) => s.patch(p.id, p),
     'task.run': (p) => s.run(p.id, p.mode === 'new' ? 'new' : 'here'),

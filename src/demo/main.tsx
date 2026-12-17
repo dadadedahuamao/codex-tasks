@@ -76,7 +76,7 @@ const calls: Record<string, (v: any) => unknown> = {
     if (scene === '41') throw { code: 'unavailable' }
     const empty = scene === '40'
     return {
-      seq: 0, tasks: tasks.map(view), projects: empty ? [] : projects, workspaces: empty ? [] : workspaces, codex: state.codex, settings: { autoArchiveDays: 7 },
+      seq: 0, tasks: tasks.map(view), projects: empty ? [] : projects, workspaces: empty ? [] : workspaces, codex: state.codex, settings: { autoArchiveDays: 7, archiveChatWithTask: true },
       prefer: { workspaceId: 'D:\\work\\shop-web' }, ui: null
     }
   },
@@ -130,7 +130,7 @@ const calls: Record<string, (v: any) => unknown> = {
     tasks[tasks.findIndex((o) => o.id === t.id)] = t
     return { task: push(t) }
   },
-  'settings.save': (v) => v,
+  'settings.save': (v) => ({ autoArchiveDays: 7, archiveChatWithTask: true, ...v }),
   'image.put': (v) => {
     const parts = (uploads[v.key] ??= [])
     parts.push(v.data)

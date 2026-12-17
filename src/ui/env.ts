@@ -12,7 +12,14 @@ export interface Api {
 export const env = { now: () => Date.now(), frozen: false }
 
 /** recent 是最近用过的项目编号 */
-export const db: Meta & { prefer: Prefer; recent: string[] } = { projects: [], workspaces: [], codex: { ready: true, models: [] }, settings: { autoArchiveDays: 7 }, prefer: {}, recent: [] }
+export const db: Meta & { prefer: Prefer; recent: string[] } = {
+  projects: [],
+  workspaces: [],
+  codex: { ready: true, models: [] },
+  settings: { autoArchiveDays: 7, archiveChatWithTask: true },
+  prefer: {},
+  recent: []
+}
 
 export const projectName = (t: TaskView) => db.projects.find((p) => p.id === t.projectId)?.name ?? t.projectName
 export const wsOf = (t: TaskView) => db.workspaces.find((w) => w.id === t.workspaceId)

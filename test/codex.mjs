@@ -79,6 +79,12 @@ export class Conn {
       case 'thread/name/set':
         w.threads.get(p.threadId).name = p.name
         return {}
+      case 'thread/archive':
+        if (w.threads.get(p.threadId)) w.threads.get(p.threadId).archived = true
+        return {}
+      case 'thread/unarchive':
+        if (w.threads.get(p.threadId)) w.threads.get(p.threadId).archived = false
+        return {}
       case 'thread/read':
         return { thread: structuredClone(w.threads.get(p.threadId)) }
       case 'thread/turns/list':

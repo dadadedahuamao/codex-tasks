@@ -280,3 +280,44 @@ test('图片随说明一起发送，并按顺序编号', async () => {
   assert.match(input[0].text, /任务图片：图片 1\n[\s\S]*1\. 与图片一致（见图片 2）/)
   assert.deepEqual(input.slice(1).map((x: any) => [x.type, path.basename(x.path)]), [['localImage', a], ['localImage', b]])
 })
+
+test('同步归档会话默认开启，兼容旧配置，且联动 Codex 会话归档与取消归档', async () => {
+  const kv = memory(new Map([['meta', { version: 1, nextNo: 1, settings: { autoArchiveDays: 7 } }]]))
+  const { s, store, go, clock, sent, world } = await setup({ kv })
+  assert.deepEqual(store.settings, { autoArchiveDays: 7, archiveChatWithTask: true })
+
+  const t = await go('x')
+  await until(() => t.status === 'pending')
+  const threadId = t.run!.thread!
+  s.accept(t.id)
+
+  // 手动归档与撤销归档
+  const { undo } = s.archive(t.id)
+  await until(() => sent('thread/archive').length === 1)
+  assert.equal(sent('thread/archive')[0].threadId, threadId)
+  assert.equal(world.threads.get(threadId).archived, true)
+
+  s.undo(undo)
+  await until(() => sent('thread/unarchive').length === 1)
+  assert.equal(sent('thread/unarchive')[0].threadId, threadId)
+  assert.equal(world.threads.get(threadId).archived, false)
+
+  // 到期自动归档与手动恢复
+  clock.t += 8 * DAY
+  s.sweep()
+  await until(() => sent('thread/archive').length === 2)
+  assert.equal(world.threads.get(threadId).archived, true)
+
+  s.restore(t.id)
+  await until(() => sent('thread/unarchive').length === 2)
+  assert.equal(world.threads.get(threadId).archived, false)
+
+  // 关闭开关后归档与恢复均不联动会话
+  const saved = s.saveSettings({ archiveChatWithTask: false })
+  assert.deepEqual(saved, { autoArchiveDays: 7, archiveChatWithTask: false })
+  s.archive(t.id)
+  s.restore(t.id)
+  await wait(30)
+  assert.equal(sent('thread/archive').length, 2)
+  assert.equal(sent('thread/unarchive').length, 2)
+})

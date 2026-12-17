@@ -1261,12 +1261,20 @@ var Service = class {
     this.undos.set(token2, { at: this.now(), before });
     return { task: this.view(t), undo: token2 };
   }
+  /** 撤销最近一次可撤销的任务状态变更，若撤销的是归档则按配置同步取消归档会话 */
   undo(token2) {
     const u = this.undos.get(token2);
     this.undos.delete(token2);
     if (!u || this.now() - u.at > UNDO_FOR || this.lives.has(u.before.id)) throw new UserError("已经超过可撤销的时间");
+    const cur = this.store.tasks.get(u.before.id);
+    const unarchiving = !!cur?.archivedAt && !u.before.archivedAt;
     this.store.tasks.set(u.before.id, u.before);
-    return { task: this.view(this.touch(u.before)) };
+    const view = this.view(this.touch(u.before));
+    if (unarchiving) {
+      this.log(`撤销任务归档：${code(u.before)}`);
+      void this.syncThreadArchive(u.before, false);
+    }
+    return { task: view };
   }
   idle(id) {
     const t = this.need(id);
@@ -1286,9 +1294,16 @@ var Service = class {
     this.idle(id);
     return this.undoable(id, (t) => Object.assign(t, { status: "todo", reason: void 0, doneAt: void 0, run: void 0 }));
   }
+  /** 归档已完成任务，并在开启同步归档会话时通过 Codex app-server 同步归档对应会话 */
   archive(id) {
     if (this.need(id).status !== "done") throw new UserError("只有已完成的任务可以归档", "conflict");
-    return this.undoable(id, (t) => this.slim(t));
+    const res = this.undoable(id, (t2) => this.slim(t2));
+    const t = this.store.tasks.get(id);
+    if (t) {
+      this.log(`手动归档任务：${code(t)}`);
+      void this.syncThreadArchive(t, true);
+    }
+    return res;
   }
   /** 归档时精简记录，控制存储占用 */
   slim(t) {
@@ -1300,13 +1315,30 @@ var Service = class {
     r.feed = r.feed.slice(0, 12).map(({ names: _, ...f }) => f);
     r.files = r.files.slice(0, 50);
   }
+  /** 恢复已归档任务到看板，并在开启同步归档会话时同步取消归档对应会话 */
   restore(id) {
     this.writable();
     const t = this.need(id);
     const days = this.store.settings.autoArchiveDays;
     t.archivedAt = void 0;
     if (days && t.doneAt && this.now() - t.doneAt > days * DAY) t.doneAt = this.now();
-    return { task: this.view(this.touch(t)) };
+    this.log(`恢复归档任务：${code(t)}`);
+    const view = this.view(this.touch(t));
+    void this.syncThreadArchive(t, false);
+    return { task: view };
+  }
+  /** 按同步归档会话开关联动调用 Codex thread/archive 或 thread/unarchive，异常仅记录日志不阻断任务状态流转 */
+  async syncThreadArchive(t, archived) {
+    if (!this.store.settings.archiveChatWithTask) return;
+    const threadId = t.run?.thread;
+    if (!threadId) return;
+    const method = archived ? "thread/archive" : "thread/unarchive";
+    try {
+      await this.read(method, { threadId });
+      this.log(`已随任务 ${code(t)} 同步${archived ? "归档" : "取消归档"} Codex 会话：${threadId}`);
+    } catch (e) {
+      this.log(`随任务 ${code(t)} 同步${archived ? "归档" : "取消归档"} Codex 会话失败：${textOf(e)}`);
+    }
   }
   delete(id) {
     return this.exclusive(id, async () => {
@@ -1330,16 +1362,21 @@ var Service = class {
     if (draft) for (const id of this.imagesOf({ images: draft.images, accept: [...draft.accept ?? [], ...draft.line ? [draft.line] : []] })) used.add(id);
     await this.images.clean(used, only).catch((e) => this.log("清理图片失败：" + textOf(e)));
   }
-  saveSettings(days) {
+  /** 保存归档设置，支持兼容单传自动归档天数或按字段增量更新 */
+  saveSettings(input) {
     this.writable();
+    const patch = typeof input === "number" ? { autoArchiveDays: input } : input ?? {};
+    const days = patch.autoArchiveDays ?? this.store.settings.autoArchiveDays;
     if (![0, 3, 7, 30].includes(days)) throw new UserError("不支持的天数", "invalid_params");
-    this.store.settings = { autoArchiveDays: days };
+    const archiveChatWithTask = typeof patch.archiveChatWithTask === "boolean" ? patch.archiveChatWithTask : this.store.settings.archiveChatWithTask;
+    this.store.settings = { autoArchiveDays: days, archiveChatWithTask };
     this.store.saveMeta();
+    this.log(`更新归档设置：autoArchiveDays=${days}，archiveChatWithTask=${archiveChatWithTask}`);
     this.sweep();
     this.postMeta();
     return this.store.settings;
   }
-  /** 自动归档 */
+  /** 自动归档已到期的已完成任务，并按配置同步归档会话 */
   sweep() {
     const days = this.store.settings.autoArchiveDays;
     if (!days || this.store.readOnly) return;
@@ -1347,6 +1384,8 @@ var Service = class {
       if (t.status !== "done" || t.archivedAt || !t.doneAt || this.now() - t.doneAt <= days * DAY) continue;
       this.slim(t);
       this.touch(t);
+      this.log(`到期自动归档任务：${code(t)}`);
+      void this.syncThreadArchive(t, true);
     }
   }
 };
@@ -1396,7 +1435,10 @@ function makeApi(s2, feed2, saveUi = () => {
       saveUi(p);
       return null;
     },
-    "settings.save": (p) => s2.saveSettings(p.autoArchiveDays),
+    "settings.save": (p) => s2.saveSettings({
+      ...typeof p.autoArchiveDays === "number" ? { autoArchiveDays: p.autoArchiveDays } : {},
+      ...typeof p.archiveChatWithTask === "boolean" ? { archiveChatWithTask: p.archiveChatWithTask } : {}
+    }),
     "task.save": (p) => s2.save(p),
     "task.patch": (p) => s2.patch(p.id, p),
     "task.run": (p) => s2.run(p.id, p.mode === "new" ? "new" : "here"),
@@ -1600,7 +1642,7 @@ var LAZY = 2e3;
 var size = (v) => Buffer.byteLength(JSON.stringify(v));
 var Store = class {
   tasks = /* @__PURE__ */ new Map();
-  settings = { autoArchiveDays: 7 };
+  settings = { autoArchiveDays: 7, archiveChatWithTask: true };
   readOnly = false;
   /** 最近一次写入失败的原因 */
   lastError = "";
@@ -1620,7 +1662,12 @@ var Store = class {
   async load() {
     const meta = await this.kv.get("meta") ?? {};
     if ((meta.version ?? VERSION) > VERSION) this.readOnly = true;
-    if (meta.settings) this.settings = { ...this.settings, ...meta.settings };
+    if (meta.settings) {
+      this.settings = {
+        autoArchiveDays: typeof meta.settings.autoArchiveDays === "number" ? meta.settings.autoArchiveDays : this.settings.autoArchiveDays,
+        archiveChatWithTask: typeof meta.settings.archiveChatWithTask === "boolean" ? meta.settings.archiveChatWithTask : true
+      };
+    }
     const keys = await this.kv.keys();
     const stale = [];
     for (const key of keys.filter((k) => k.startsWith("arc:"))) {
