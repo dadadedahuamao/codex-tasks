@@ -745,7 +745,11 @@ var CODEX_FOR = 5 * 6e4;
 var FILES_FOR = 8e3;
 var READER_FOR = 12e4;
 var QUEUE_WAIT = 6e4;
+var WAKE_WAIT = 4500;
+var WAKE_POLL = 180;
+var WAKE_COOLDOWN = 6e4;
 var OUTSIDE_WAIT = 30 * 6e4;
+var BOARD_PLUGIN_ID = "codex-tasks@codex-tasks";
 var PENDING_DELETE_TTL = 7 * DAY;
 var PENDING_DELETE_MAX_ERRORS = 5;
 var ARCHIVE_RETRY = 3e3;
@@ -789,6 +793,10 @@ var Service = class _Service {
   /** 会话最近一次的更新时间，没有变化就不必再读 */
   seen = /* @__PURE__ */ new Map();
   active = /* @__PURE__ */ new Map();
+  /** 外部（客户端托管）会话中已经同步到动态流的条目编号集合，防止轮询重复计入 */
+  syncedItems = /* @__PURE__ */ new Map();
+  /** 客户端唤醒回退后的冷却截止时间 */
+  wakeCoolUntil = 0;
   looking = false;
   flushingDeletes = false;
   /** 会话归档依次执行，避免归档和撤销交错 */
@@ -814,6 +822,17 @@ var Service = class _Service {
   /** 正在执行或正在处理的数量，不为零时后台不能退出 */
   get running() {
     return this.lives.size + this.busy.size;
+  }
+  /** 是否存在交由 Codex 桌面客户端运行中的任务，用于加快只读轮询与保持后台活跃 */
+  get hasOutsideRunning() {
+    for (const t of this.store.tasks.values()) {
+      if (!t.archivedAt && t.status === "running" && t.run?.outside) return true;
+    }
+    return false;
+  }
+  /** 收到前端桌面端在线信号时立即清除唤醒冷却，恢复优先交由客户端无锁执行 */
+  noteDesktopOnline() {
+    this.wakeCoolUntil = 0;
   }
   /** 是否存在尚未完成的会话归档或延迟补删待办 */
   get hasPendingSync() {
@@ -1170,8 +1189,85 @@ var Service = class _Service {
     if (!thread?.id) throw new UserError("创建会话失败，未收到会话编号");
     return thread.id;
   }
-  /** 在已登记的工作区启动独立会话，复用任务执行的连接生命周期和人工授权通道 */
-  async startPrompt(v, defaults) {
+  /** 判断当前是否具备唤醒 Codex 桌面客户端同进程执行的条件 */
+  async canTryWake() {
+    if (!this.d.wake || this.now() < this.wakeCoolUntil) return false;
+    if (!this.d.desktopOnline) return true;
+    return this.d.desktopOnline().catch(() => false);
+  }
+  /** 构造供 thread/settings/update 持久化写入的沙盒策略对象 */
+  sandboxPolicyFor(access3, cwd) {
+    if (access3 === "full") return { type: "dangerFullAccess" };
+    return { type: "workspaceWrite", writableRoots: [cwd], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false };
+  }
+  /** 将任务的模型、推理强度、沙盒权限及插件开关持久化写入会话配置，确保客户端跨进程恢复时完整继承 */
+  async saveThreadSettings(link, threadId, cwd, t, allowPlugin) {
+    await link.call("thread/settings/update", {
+      threadId,
+      approvalPolicy: POLICY[t.access].approvalPolicy,
+      approvalsReviewer: POLICY[t.access].approvalsReviewer,
+      sandboxPolicy: this.sandboxPolicyFor(t.access, cwd),
+      ...t.model ? { model: t.model } : {},
+      ...t.effort ? { effort: t.effort } : {},
+      disabledPluginIds: allowPlugin ? [] : [BOARD_PLUGIN_ID]
+    }).catch((e) => this.log(`持久化会话配置失败（${threadId}，将沿用默认配置）：${textOf(e)}`));
+  }
+  /** 无锁入队消息并静默唤醒 Codex 桌面客户端接管执行，超时未消费时安全撤回并返回回退标记 */
+  async handoffToClient(threadId, input, prevTurnId) {
+    const clientMsgId = `codex-tasks-${this.now().toString(36)}-${randomUUID().slice(0, 6)}`;
+    let queuedId;
+    try {
+      const added = await this.read("thread/queue/add", { threadId, clientUserMessageId: clientMsgId, input });
+      queuedId = added?.queuedSubmission?.id;
+    } catch (e) {
+      this.log(`入队等待客户端接管失败（${threadId}），将回退本地连接：${textOf(e)}`);
+      return { handedOff: false };
+    }
+    const cancelQueued = async () => {
+      if (!queuedId) return false;
+      try {
+        const res = await this.read("thread/queue/delete", { threadId, queuedSubmissionId: queuedId });
+        return res?.deleted === false;
+      } catch (e) {
+        this.log(`撤回未消费队列消息异常（${threadId}）：${textOf(e)}`);
+        return false;
+      }
+    };
+    try {
+      await this.d.wake(threadId);
+    } catch (e) {
+      this.log(`发送客户端静默唤醒失败（${threadId}），将回退本地连接：${textOf(e)}`);
+      const alreadyConsumed = await cancelQueued();
+      return alreadyConsumed ? { handedOff: true } : { handedOff: false };
+    }
+    const waitMs = Math.max(40, Math.round(WAKE_WAIT * this.pace));
+    const pollMs = Math.max(8, Math.round(WAKE_POLL * this.pace));
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, pollMs));
+      const list2 = await this.read("thread/queue/list", { threadId, limit: 10 }).catch(() => void 0);
+      const items = Array.isArray(list2?.data) ? list2.data : [];
+      const stillQueued = queuedId ? items.some((x) => x?.id === queuedId) : items.length > 0;
+      if (!stillQueued) {
+        const latest = await this.latest(threadId).catch(() => void 0);
+        const turn = latest && latest.id !== prevTurnId ? latest : void 0;
+        this.log(`Codex 桌面客户端已无锁接管会话：${threadId}${turn?.id ? `（turn=${turn.id}）` : ""}`);
+        return { handedOff: true, turn };
+      }
+    }
+    const consumedOnCancel = await cancelQueued();
+    if (consumedOnCancel) {
+      const latest = await this.latest(threadId).catch(() => void 0);
+      const turn = latest && latest.id !== prevTurnId ? latest : void 0;
+      this.log(`Codex 桌面客户端在撤回前完成接管：${threadId}`);
+      return { handedOff: true, turn };
+    }
+    this.wakeCoolUntil = this.now() + WAKE_COOLDOWN;
+    this.log(`Codex 桌面客户端未在 ${waitMs}ms 内接管会话 ${threadId}，已撤回排队消息并回退本地连接`);
+    return { handedOff: false };
+  }
+  /** 在已登记的工作区启动独立会话，优先交由 Codex 桌面客户端无锁接管并立即打开，客户端离线时回退本地连接 */
+  async startPrompt(v, defaults, deferOpen = false) {
     this.writable();
     if (!Array.isArray(v.images) || !v.images.every(Images.valid)) throw new UserError("图片编号无效，请重新添加图片");
     if (typeof v.request !== "string" || !v.request.trim() && !v.images.length) throw new UserError("请填写需求或添加图片");
@@ -1210,10 +1306,26 @@ var Service = class _Service {
     this.log(`正在启动建单会话：${projectName}，${v.status}，图片 ${v.images.length} 张`);
     return this.exclusive(t.id, async () => {
       let link;
+      const payload = this.input(text, v.images);
       try {
         link = await this.d.connect(cwd, { allowPlugin: true });
         run2.thread = await this.newSession(t, link, cwd);
-        await this.begin(t, run2, link, this.input(text, v.images), true);
+        if (await this.canTryWake()) {
+          await link.call("thread/name/set", { threadId: run2.thread, name: cut(`提示词建单 · ${projectName}`, 80) }).catch((e) => this.log("建单会话命名失败：" + textOf(e)));
+          await this.saveThreadSettings(link, run2.thread, cwd, t, true);
+          await link.close();
+          link = void 0;
+          const handoff = await this.handoffToClient(run2.thread, payload);
+          if (handoff.handedOff) {
+            const url = `codex://threads/${run2.thread}`;
+            if (!deferOpen) await this.d.launch?.(url).catch((e) => this.log("自动打开建单会话失败：" + textOf(e)));
+            this.log(`已由 Codex 桌面客户端无锁接管建单会话：${run2.thread}`);
+            return { thread: run2.thread, opened: true, url };
+          }
+          link = await this.d.connect(cwd, { allowPlugin: true });
+          await link.call("thread/resume", { threadId: run2.thread, excludeTurns: true, model: t.model ?? null, ...POLICY[t.access] });
+        }
+        await this.begin(t, run2, link, payload, true);
       } catch (error) {
         await link?.close();
         this.log(`建单会话启动失败：${error?.name}`);
@@ -1224,6 +1336,7 @@ var Service = class _Service {
       return { thread: run2.thread, opened: false };
     });
   }
+  /** 启动任务执行，优先预建落盘并唤醒 Codex 桌面客户端同进程无锁执行，离线或未接管时回退本地连接 */
   run(id, mode) {
     return this.exclusive(id, async () => {
       const t = this.need(id);
@@ -1251,9 +1364,35 @@ var Service = class _Service {
         link = await this.d.connect(cwd);
         run2.thread = await this.newSession(t, link, cwd);
         await link.call("thread/name/set", { threadId: run2.thread, name: cut(`${code(t)} ${t.title}`, 80) }).catch((e) => this.log("会话命名失败：" + textOf(e)));
-        pushFeed(run2, { at: run2.startedAt, kind: "start", text: "启动 Codex", detail: run2.branch || run2.path });
         const { text, pics } = this.brief(t);
-        await this.begin(t, run2, link, this.input(text, pics));
+        const payload = this.input(text, pics);
+        if (await this.canTryWake()) {
+          await this.saveThreadSettings(link, run2.thread, cwd, t, false);
+          await link.close();
+          link = void 0;
+          const handoff = await this.handoffToClient(run2.thread, payload);
+          if (handoff.handedOff) {
+            this.syncedItems.delete(t.id);
+            pushFeed(run2, { at: run2.startedAt, kind: "start", text: "交由 Codex 客户端执行", detail: run2.branch || run2.path });
+            Object.assign(run2, {
+              outside: true,
+              turn: handoff.turn?.id,
+              queued: handoff.turn ? void 0 : this.now(),
+              now: "Codex 客户端正在处理"
+            });
+            Object.assign(t, { status: "running", reason: void 0, doneAt: void 0, run: run2 });
+            this.active.set(run2.thread, this.now());
+            this.log(`任务 ${code(t)} 已交由 Codex 桌面客户端无锁执行：${run2.thread}`);
+            const view = this.view(this.touch(t));
+            void this.peek(t).catch(() => {
+            });
+            return view;
+          }
+          link = await this.d.connect(cwd);
+          await link.call("thread/resume", { threadId: run2.thread, excludeTurns: true, model: t.model ?? null, ...POLICY[t.access] });
+        }
+        pushFeed(run2, { at: run2.startedAt, kind: "start", text: "启动 Codex", detail: run2.branch || run2.path });
+        await this.begin(t, run2, link, payload);
       } catch (e) {
         await link?.close();
         if (tree) await this.git.removeTree(tree.path).catch(() => {
@@ -1488,7 +1627,42 @@ var Service = class _Service {
           return record("你补充了要求");
         }
       }
-      if (r.outside) return this.enqueue(t, msg, record);
+      if (r.outside) return this.enqueue(t, msg, record, true);
+      const fullMsg = [...r.unsent ?? [], msg].join("\n\n");
+      if (await this.canTryWake()) {
+        const cwd = await stat3(r.path).then(() => r.path, () => void 0);
+        if (cwd) {
+          let prep;
+          try {
+            prep = await this.d.connect(cwd);
+            await prep.call("thread/resume", { threadId: r.thread, excludeTurns: true, model: t.model ?? null, ...POLICY[t.access] });
+            await this.saveThreadSettings(prep, r.thread, cwd, t, false);
+          } catch (e) {
+            if (!occupied(e)) this.log(`同步回复会话配置跳过（${r.thread}）：${textOf(e)}`);
+          } finally {
+            await prep?.close();
+          }
+        }
+        const handoff = await this.handoffToClient(r.thread, this.input(fullMsg), r.turn);
+        if (handoff.handedOff) {
+          r.unsent = void 0;
+          Object.assign(r, {
+            outside: true,
+            endedAt: void 0,
+            ask: void 0,
+            request: void 0,
+            turn: handoff.turn?.id ?? r.turn,
+            queued: handoff.turn ? void 0 : this.now(),
+            now: "Codex 客户端正在处理"
+          });
+          Object.assign(t, { status: "running", reason: void 0, doneAt: void 0 });
+          this.active.set(r.thread, this.now());
+          const view = record(as);
+          void this.peek(t).catch(() => {
+          });
+          return view;
+        }
+      }
       const before = r.now;
       let link;
       try {
@@ -1497,7 +1671,7 @@ var Service = class _Service {
         r.now = "正在处理你的回复";
         record(as);
         try {
-          await this.begin(t, r, link, this.input([...r.unsent ?? [], msg].join("\n\n")));
+          await this.begin(t, r, link, this.input(fullMsg));
           r.unsent = void 0;
         } catch (e) {
           r.messages.pop();
@@ -1509,18 +1683,21 @@ var Service = class _Service {
         await link?.close();
         r.now = before;
         this.touch(t);
-        if (occupied(e)) return this.enqueue(t, msg, record);
+        if (occupied(e)) return this.enqueue(t, msg, record, true);
         if (/no rollout found|not found|no such/i.test(textOf(e))) throw new UserError("原来的会话已经不在，请重新执行");
         throw new UserError("发送失败：" + explain({ message: textOf(e) }));
       }
     });
   }
-  /** 会话正在 Codex 里打开：把回复放进它的队列，由那边处理 */
-  async enqueue(t, msg, record) {
+  /** 会话正在 Codex 里打开：把回复放进它的队列，并按需静默唤醒客户端处理 */
+  async enqueue(t, msg, record, tryWake = false) {
     const r = t.run;
     await this.read("thread/queue/add", { threadId: r.thread, clientUserMessageId: `codex-tasks-${this.now().toString(36)}`, input: this.input(msg) }).catch((e) => {
       throw new UserError("发送失败：" + textOf(e));
     });
+    if (tryWake && r.thread && await this.canTryWake()) {
+      void this.d.wake(r.thread).catch((e) => this.log(`唤醒客户端消费补充消息失败（${r.thread}）：${textOf(e)}`));
+    }
     if (t.status !== "running") {
       Object.assign(r, { outside: true, queued: this.now(), endedAt: void 0, ask: void 0, now: "等 Codex 会话处理你的回复" });
       Object.assign(t, { status: "running", reason: void 0, doneAt: void 0 });
@@ -1542,9 +1719,6 @@ var Service = class _Service {
   }
   async latest(thread) {
     return (await this.read("thread/turns/list", { threadId: thread, limit: 1, sortDirection: "desc", itemsView: "full" })).data[0];
-  }
-  async talk(r) {
-    return toMessages((await this.read("thread/read", { threadId: r.thread, includeTurns: true })).thread.turns, r.path);
   }
   /** 定时检查：用户可能直接在 Codex 的会话窗口里继续了任务 */
   async look() {
@@ -1584,6 +1758,7 @@ var Service = class _Service {
         r.outside = void 0;
         return this.pend(t, "paused", "回复已经放进会话的队列，但 Codex 还没有处理。请打开会话查看。", { kind: "ask", text: "回复还没有处理" });
       }
+      if (!turn) return;
       if (!going) return this.finish(t, turn);
       if (this.now() - (this.active.get(r.thread) ?? this.now()) > OUTSIDE_WAIT) return this.finish(t, { ...turn, status: "interrupted" });
       return this.follow(t);
@@ -1597,23 +1772,66 @@ var Service = class _Service {
     this.touch(t);
     await this.follow(t);
   }
+  /** 读取会话全部轮次并同步客户端托管会话的新增工具动态与对话消息 */
+  async readTurns(r) {
+    const res = await this.read("thread/read", { threadId: r.thread, includeTurns: true });
+    return Array.isArray(res?.thread?.turns) ? res.thread.turns : [];
+  }
+  /** 将客户端托管会话里新出现的工具步骤补充到任务动态和活动计数，按条目编号去重 */
+  syncOutsideActivities(t, turns) {
+    const r = t.run;
+    let seen = this.syncedItems.get(t.id);
+    if (!seen) {
+      seen = /* @__PURE__ */ new Set();
+      this.syncedItems.set(t.id, seen);
+    }
+    let changed = false;
+    for (const turn of turns) {
+      for (const item of turn?.items ?? []) {
+        const itemId = typeof item?.id === "string" && item.id ? item.id : void 0;
+        if (!itemId || seen.has(itemId)) continue;
+        seen.add(itemId);
+        if (item.type === "fileChange") this.note(r, item);
+        const act = describe(item, r.path);
+        if (act && (act.kind !== "web" || act.target)) {
+          addActivity(r, act, this.now());
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
   /** 同步会话里的新内容 */
   async follow(t) {
     const r = t.run;
-    const list2 = await this.talk(r);
-    if (t.run !== r || JSON.stringify(list2) === JSON.stringify(r.messages)) return;
-    r.messages = list2;
-    const last = list2.at(-1);
-    if (last && last.role !== "user") r.now = last.role === "agent" ? headline(last.text) : last.text;
+    const turns = await this.readTurns(r);
+    if (t.run !== r) return;
+    const list2 = toMessages(turns, r.path);
+    const activityChanged = this.syncOutsideActivities(t, turns);
+    const msgChanged = JSON.stringify(list2) !== JSON.stringify(r.messages);
+    if (!msgChanged && !activityChanged) return;
+    if (msgChanged) {
+      r.messages = list2;
+      const last = list2.at(-1);
+      if (last && last.role !== "user") r.now = last.role === "agent" ? headline(last.text) : last.text;
+    }
     this.queueFiles(t);
     this.touch(t, true);
   }
+  /** 结束客户端托管轮次，补齐最终动态与消息后进入结算状态 */
   async finish(t, turn) {
     const r = t.run;
-    const list2 = await this.talk(r).catch(() => r.messages ?? []);
+    const turns = await this.readTurns(r).catch(() => void 0);
+    const list2 = turns ? toMessages(turns, r.path) : r.messages ?? [];
     if (t.run !== r || this.lives.has(t.id)) return;
+    if (turns) this.syncOutsideActivities(t, turns);
     r.messages = turn.status === "failed" && list2.at(-1)?.role === "error" ? list2.slice(0, -1) : list2;
     this.settle(t, turn, lastWords(turn.items));
+  }
+  /** 通过系统默认方式直接打开指定 Codex 会话链接，仅允许合法的 codex://threads/ 地址 */
+  async openThreadUrl(url) {
+    if (!/^codex:\/\/threads\/[\w-]+$/i.test(String(url ?? "").trim())) throw new UserError("会话链接无效", "invalid_params");
+    await this.d.launch?.(url.trim());
   }
   /** 返回会话链接，direct 为真时由系统打开 */
   async open(id, direct = false) {
@@ -1872,6 +2090,7 @@ var Service = class _Service {
     }
     for (const [k, u] of this.undos) if (u.before.id === id) this.undos.delete(k);
     this.archiveRetryAt.delete(id);
+    this.syncedItems.delete(id);
   }
   /** 将被 Codex 桌面端占用的待删会话登记到持久化队列，等待写锁释放后后台自动补删 */
   enqueuePendingThreadDelete(threadId, taskCode) {
@@ -2148,7 +2367,11 @@ function makeApi(s2, feed2, saveUi = () => {
       const hit = s2.workspaces.some((item) => item.id === p.workspaceId && item.projectId === p.projectId);
       if (!hit || !s2.codex.models.length) await s2.refresh();
       const defaults = s2.store.settings.taskDefaults;
-      return s2.startPrompt(p, { ...promptModelFor(s2, defaults), access: accessFor(defaults) });
+      return s2.startPrompt(p, { ...promptModelFor(s2, defaults), access: accessFor(defaults) }, !!p.inApp);
+    },
+    "prompt.open": async (p) => {
+      await s2.openThreadUrl(String(p.url ?? ""));
+      return null;
     },
     "task.save": (p) => s2.save(p),
     "task.patch": (p) => s2.patch(p.id, p),
@@ -2179,10 +2402,10 @@ function makeApi(s2, feed2, saveUi = () => {
     "image.thumb": (p) => s2.images.thumb(p.id),
     "image.read": (p) => s2.images.read(p.id, Number(p.i) || 0),
     "file.locate": (p) => s2.locate(p.id, p.path),
-    "update.status": () => updater2?.status() ?? { phase: "idle", currentVersion: true ? "1.5.0" : "1.1.0", available: false },
-    "update.check": (p) => updater2?.check({ force: !!p.force, silent: !!p.silent }) ?? { phase: "idle", currentVersion: true ? "1.5.0" : "1.1.0", available: false },
-    "update.install": (p) => updater2?.install({ forceStandalone: !!p.forceStandalone }) ?? { phase: "idle", currentVersion: true ? "1.5.0" : "1.1.0", available: false },
-    "update.dismiss": (p) => updater2?.dismiss(typeof p.version === "string" ? p.version : void 0) ?? { phase: "idle", currentVersion: true ? "1.5.0" : "1.1.0", available: false },
+    "update.status": () => updater2?.status() ?? { phase: "idle", currentVersion: true ? "1.6.0" : "1.1.0", available: false },
+    "update.check": (p) => updater2?.check({ force: !!p.force, silent: !!p.silent }) ?? { phase: "idle", currentVersion: true ? "1.6.0" : "1.1.0", available: false },
+    "update.install": (p) => updater2?.install({ forceStandalone: !!p.forceStandalone }) ?? { phase: "idle", currentVersion: true ? "1.6.0" : "1.1.0", available: false },
+    "update.dismiss": (p) => updater2?.dismiss(typeof p.version === "string" ? p.version : void 0) ?? { phase: "idle", currentVersion: true ? "1.6.0" : "1.1.0", available: false },
     "tool.create": (p) => create(s2, p),
     "tool.list": (p) => list(s2, p)
   };
@@ -2423,7 +2646,7 @@ var connect = async (cwd, options) => {
     })
   };
   try {
-    await link.call("initialize", { clientInfo: { name: "codex-tasks", title: "Codex Tasks", version: "1.5.0" }, capabilities: { experimentalApi: true } }, 3e4);
+    await link.call("initialize", { clientInfo: { name: "codex-tasks", title: "Codex Tasks", version: "1.6.0" }, capabilities: { experimentalApi: true } }, 3e4);
     send({ method: "initialized" });
   } catch (e) {
     void link.close();
@@ -3505,19 +3728,40 @@ var log = (m) => void appendFile(logFile, `${(/* @__PURE__ */ new Date()).toISOS
 });
 process.on("uncaughtException", (e) => log("异常：" + (e.stack ?? e.message)));
 process.on("unhandledRejection", (e) => log("异常：" + (e?.stack ?? String(e))));
-var launch = (url) => new Promise((ok, no) => {
-  const [cmd, ...args2] = process.platform === "win32" ? ["rundll32.exe", "url.dll,FileProtocolHandler", url] : process.platform === "darwin" ? ["open", url] : ["xdg-open", url];
+var launch = (url, background = false) => new Promise((ok, no) => {
+  const [cmd, ...args2] = process.platform === "win32" ? ["rundll32.exe", "url.dll,FileProtocolHandler", url] : process.platform === "darwin" ? background ? ["open", "-g", url] : ["open", url] : ["xdg-open", url];
   execFile4(cmd, args2, { windowsHide: true }, (e) => e ? no(new Error("无法打开 Codex 会话")) : ok());
 });
+var desktopSeenAt = 0;
+var desktopProbeCache;
+var isDesktopRunning = async () => {
+  if (process.env.CODEX_TASKS_CODEX && process.env.CODEX_TASKS_ALLOW_WAKE !== "1") return false;
+  const now = Date.now();
+  if (now - desktopSeenAt < 3e4) return true;
+  if (desktopProbeCache && now - desktopProbeCache.at < 3e3) return desktopProbeCache.online;
+  const online = await new Promise((resolve) => {
+    if (process.platform === "win32") {
+      execFile4("tasklist.exe", ["/FI", "IMAGENAME eq ChatGPT.exe", "/NH"], { windowsHide: true, timeout: 3e3 }, (err, out) => {
+        resolve(!err && /chatgpt\.exe/i.test(String(out ?? "")));
+      });
+      return;
+    }
+    const [cmd, args2] = process.platform === "darwin" ? ["pgrep", ["-f", "Codex\\.app/Contents/MacOS"]] : ["pgrep", ["-fi", "codex"]];
+    execFile4(cmd, args2, { timeout: 3e3 }, (err) => resolve(!err));
+  });
+  desktopProbeCache = { at: Date.now(), online };
+  return online;
+};
+var wake = (threadId) => launch(`codex://threads/wake/${threadId}`, true);
 await mkdir6(dir, { recursive: true });
 if ((await stat5(logFile).catch(() => null))?.size > 1 << 20) await rm4(logFile, { force: true });
 var token = Buffer.from(await secret(dir));
 var kv = fileKV(path8.join(dir, "data"));
 var feed = new Feed();
 var store = new Store(kv, log);
-var s = new Service({ store, connect, dir, log, launch, post: (event, payload) => feed.push(event, payload) });
+var s = new Service({ store, connect, dir, log, launch: (url) => launch(url, false), desktopOnline: isDesktopRunning, wake, post: (event, payload) => feed.push(event, payload) });
 var updater = new Updater({
-  currentVersion: "1.5.0",
+  currentVersion: "1.6.0",
   repo: "dadadedahuamao/codex-tasks",
   dataDir: dir,
   kv,
@@ -3577,7 +3821,7 @@ var server = createServer((socket) => {
       if (given.length !== token.length || !timingSafeEqual(given, token)) return void socket.destroy();
       known = true;
       sockets.add(socket);
-      return send({ hello: { version: "1.5.0", build: buildId, busy: s.running > 0 } });
+      return send({ hello: { version: "1.6.0", build: buildId, busy: s.running > 0 } });
     }
     if (m.method === "quit") {
       if (s.running) return send({ id: m.id, error: { message: "正在执行任务", code: "conflict" } });
@@ -3585,6 +3829,10 @@ var server = createServer((socket) => {
       return void quit();
     }
     if (m.method === "events") polled = Date.now();
+    if (m.params?.desktop === true) {
+      desktopSeenAt = Date.now();
+      s.noteDesktopOnline();
+    }
     try {
       await ready;
       send({ id: m.id, result: await api(m.method, m.params) ?? null });
@@ -3611,7 +3859,7 @@ if (process.platform !== "win32") {
   await rm4(address, { force: true });
 }
 server.listen(address, () => {
-  log(`启动 ${"1.5.0"}，进程 ${process.pid}`);
+  log(`启动 ${"1.6.0"}，进程 ${process.pid}`);
   if (stay) console.log("看板的后台已启动。关闭 Codex 后任务会继续执行，按 Ctrl + C 停止。");
   ready = (async () => {
     s.ui = await kv.get("ui").catch(() => null);
@@ -3624,12 +3872,14 @@ server.listen(address, () => {
 });
 for (const sig2 of ["SIGINT", "SIGTERM"]) process.on(sig2, () => void quit());
 setInterval(() => {
-  if (leaving || !s.hasPendingSync) return;
+  if (leaving) return;
+  if (s.hasOutsideRunning) void ready.then(() => s.look()).catch((e) => log("同步客户端运行中会话异常：" + e.message));
+  if (!s.hasPendingSync) return;
   void ready.then(async () => {
     s.retryThreadArchives();
     if (store.pendingDeleteThreads.length) await s.flushPendingThreadDeletes();
   }).catch((e) => log("快速同步会话归档或补删异常：" + e.message));
-}, 2e3);
+}, 1800);
 var tick = 0;
 setInterval(() => {
   tick++;
@@ -3645,6 +3895,6 @@ setInterval(() => {
     store.retry();
     if (tick % 15 === 0) feed.push("notice", `任务没有保存成功：${store.lastError}`);
   }
-  if (stay || sockets.size || s.running || s.hasActiveSync()) idleAt = Date.now();
+  if (stay || sockets.size || s.running || s.hasOutsideRunning || s.hasActiveSync()) idleAt = Date.now();
   else if (Date.now() - idleAt > IDLE) void quit();
 }, 4e3);
