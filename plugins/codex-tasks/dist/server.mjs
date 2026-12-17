@@ -4,7 +4,7 @@ import path3 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/shared/methods.ts
-var READS = /* @__PURE__ */ new Set(["snapshot", "events", "detail", "image.thumb", "image.read", "file.locate"]);
+var READS = /* @__PURE__ */ new Set(["snapshot", "events", "detail", "image.thumb", "image.read", "file.locate", "update.status"]);
 
 // src/service/files.ts
 import { createHash, randomBytes } from "node:crypto";
@@ -176,8 +176,8 @@ var daemonScript = (dist2) => path2.join(dist2, "daemon.mjs");
 var dist = path3.dirname(fileURLToPath(import.meta.url));
 var home = homeOf(dist);
 if (home) process.env.CODEX_HOME ||= home;
-var wire = new Wire(dataDir(), daemonScript(dist), "1.0.7");
-var BOARD = `ui://codex-tasks/board-${"1.0.7"}`;
+var wire = new Wire(dataDir(), daemonScript(dist), "1.1.0");
+var BOARD = `ui://codex-tasks/board-${"1.1.0"}`;
 var VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 var svgIcon = async (file, theme) => ({
   src: "data:image/svg+xml;base64," + (await readFile2(path3.join(dist, "..", "assets", file))).toString("base64"),
@@ -258,7 +258,7 @@ var handlers = {
   initialize: async (p) => ({
     protocolVersion: VERSIONS.includes(p?.protocolVersion) ? p.protocolVersion : VERSIONS[0],
     capabilities: { tools: {}, resources: {} },
-    serverInfo: { name: "codex-tasks", title: "任务看板", version: "1.0.7", icons: await icon() }
+    serverInfo: { name: "codex-tasks", title: "任务看板", version: "1.1.0", icons: await icon() }
   }),
   ping: () => ({}),
   "tools/list": async () => ({ tools: await tools() }),
