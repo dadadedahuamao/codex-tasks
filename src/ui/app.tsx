@@ -2,8 +2,11 @@ import { Help } from './help.tsx'
 import { PromptModal } from './prompt.tsx'
 // 应用根组件：载入数据、接收推送、执行操作、保存界面状态
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
-import type { Decision, DeleteResult, Meta, Settings, Snapshot, Status, Task, TaskDefaults, TaskInput, TaskView } from '../shared/types.ts'
+import type { Decision, DeleteResult, Meta, Settings, Snapshot, Status, Task, TaskDefaults, TaskInput, TaskView, UpdateState } from '../shared/types.ts'
+import { UPDATE_INITIAL_DELAY_MS, UPDATE_POLL_TICK_MS } from '../shared/update.ts'
 import { addDays, code, dayKey, monday, range, recentProjects } from '../shared/util.ts'
+
+declare const APP_VERSION: string
 import { type Anchor, Icon, rectOf, surfaceOpen, TriCheck, type TriState } from './base.tsx'
 import { Archive } from './drawer.tsx'
 import { type Api, db, defaultsSummary, env } from './env.ts'
@@ -149,6 +152,7 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
   const [busy, setBusy] = useState(false)
   const [cover, setCover] = useState<Rect[]>([])
   const [size, setSize] = useState({ w: 0, h: 0 })
+  const [update, setUpdate] = useState<UpdateState>({ phase: 'idle', currentVersion: APP_VERSION, available: false })
   const root = useRef<HTMLDivElement>(null)
   const search = useRef<HTMLInputElement>(null)
   const draft = useRef<unknown>(null)
@@ -211,12 +215,30 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
       api.on('task', put),
       api.on('removed', ({ id }: { id: string }) => setTasks((l) => l.filter((t) => t.id !== id))),
       api.on('meta', applyMeta),
+      api.on('update', (next: UpdateState) => next && setUpdate(next)),
       api.on('notice', (text: string) => fail({ message: text })),
       api.on('reset', () => void load(true)),
       api.on('cover', setCover)
     ]
     void load()
+    void api.request('update.status').then((s: UpdateState | null) => s && setUpdate(s), () => {})
     return () => off.forEach((fn) => fn())
+  }, [])
+  // 首次打开 10 秒后后台静默检测更新，此后按 2 小时冷却周期检查并在窗口恢复或联网时补检
+  useEffect(() => {
+    if (env.frozen) return
+    const checkSilent = () => void api.request('update.check', { force: false, silent: true }).then((s: UpdateState | null) => s && setUpdate(s), () => {})
+    const initTimer = window.setTimeout(checkSilent, UPDATE_INITIAL_DELAY_MS)
+    const tick = window.setInterval(checkSilent, UPDATE_POLL_TICK_MS)
+    const onVisible = () => document.visibilityState === 'visible' && checkSilent()
+    document.addEventListener('visibilitychange', onVisible)
+    window.addEventListener('online', checkSilent)
+    return () => {
+      clearTimeout(initTimer)
+      clearInterval(tick)
+      document.removeEventListener('visibilitychange', onVisible)
+      window.removeEventListener('online', checkSilent)
+    }
   }, [])
 
   // 看板打开期间可能在 Codex 里添加了项目，新建时重新读取
@@ -525,6 +547,22 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
   const canBatch = phase === 'ready' && live.length > 0 && (view === 'board' || view === 'list') && !readOnly
   const nRun = live.filter((t) => t.status === 'running').length
   const waits = live.filter((t) => t.status === 'pending')
+  const hasUpdate = update.available && !!update.latest && update.phase !== 'done'
+  /** 手动立即检查插件更新 */
+  const checkUpdateNow = () => {
+    setUpdate((prev) => ({ ...prev, phase: 'checking', errorTitle: undefined, errorMessage: undefined }))
+    void api.request('update.check', { force: true, silent: false }).then(
+      (s: UpdateState | null) => s && setUpdate(s),
+      (e) => setUpdate((prev) => ({ ...prev, phase: 'error', errorTitle: '检查更新失败', errorMessage: messageOf(e) }))
+    )
+  }
+  /** 触发一键下载校验并安装插件更新 */
+  const installUpdateNow = (forceStandalone = false) => {
+    void api.request('update.install', { forceStandalone }).then(
+      (s: UpdateState | null) => s && setUpdate(s),
+      (e) => setUpdate((prev) => ({ ...prev, phase: 'error', errorTitle: '更新安装失败', errorMessage: messageOf(e) }))
+    )
+  }
   const t = modal && 'id' in modal ? byId(modal.id) : undefined
   const pt = byId(pop?.id)
   const extra = f.status.length + f.priority.length + (f.updated ? 1 : 0)
@@ -686,7 +724,7 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
           <div class="grow" data-k="more">
             <div class="ttl">
               <h1>任务看板</h1>
-              <button class="help-trigger" aria-label="更多选项" aria-haspopup="menu" aria-expanded={pop?.type === 'more'}
+              <button class="help-trigger" aria-label={hasUpdate ? '更多选项（有新版本）' : '更多选项'} aria-haspopup="menu" aria-expanded={pop?.type === 'more'}
                 onKeyDown={(e) => {
                   if (e.key === 'ArrowDown') {
                     e.preventDefault()
@@ -695,6 +733,7 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
                 }}
                 onClick={(e) => setPop({ type: 'more', anchor: e.currentTarget.closest('.grow')!.getBoundingClientRect() })}>
                 <Icon n="chevron-down" />
+                {hasUpdate && <i class="update-dot" aria-hidden="true" />}
               </button>
             </div>
             {(headline || summary) && (
@@ -768,7 +807,7 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
       {t && confirmType && <Confirm type={confirmType} t={t} x={x} />}
       {deleteTargets.length > 0 && <DeleteConfirm targets={deleteTargets} all={tasks} x={x} />}
       {t && modal?.type === 'reject' && <Reject t={t} text={modal.text} x={x} />}
-      <Help openLink={api.openLink} x={x} modal={modal} pop={pop} say={say} />
+      <Help openLink={api.openLink} x={x} modal={modal} pop={pop} say={say} update={update} onCheckUpdate={checkUpdateNow} onInstallUpdate={installUpdateNow} runningCount={nRun} />
       {modal?.type === 'prompt' && <PromptModal onClose={x.closeModal} />}
       {modal?.type === 'defaults' && <DefaultsModal x={x} />}
       {modal?.type === 'policy' && <Policy x={x} />}

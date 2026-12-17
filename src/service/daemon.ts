@@ -7,8 +7,10 @@ import path from 'node:path'
 import { Feed, makeApi } from './api.ts'
 import { connect } from './codex.ts'
 import { dataDir, fileKV, homeOf, secret, socketPath } from './files.ts'
+import { UPDATE_INITIAL_DELAY_MS } from '../shared/update.ts'
 import { Service } from './service.ts'
 import { Store } from './store.ts'
+import { Updater } from './updater.ts'
 import { lines } from './wire.ts'
 
 const IDLE = 3e4
@@ -36,12 +38,21 @@ const kv = fileKV(path.join(dir, 'data'))
 const feed = new Feed()
 const store = new Store(kv, log)
 const s = new Service({ store, connect, dir, log, launch, post: (event, payload) => feed.push(event, payload as never) })
+const updater = new Updater({
+  currentVersion: APP_VERSION,
+  repo: 'dadadedahuamao/codex-tasks',
+  dataDir: dir,
+  kv,
+  runningCount: () => s.running,
+  post: (event, payload) => feed.push(event, payload),
+  log
+})
 
 let saving: NodeJS.Timeout | undefined
 const api = makeApi(s, feed, (ui) => {
   clearTimeout(saving)
   saving = setTimeout(() => void kv.set('ui', ui).catch((e) => log('保存界面状态失败：' + e.message)), 500)
-})
+}, updater)
 const sockets = new Set<Socket>()
 let polled = 0
 let idleAt = Date.now()
@@ -108,7 +119,10 @@ server.listen(address, () => {
   ready = (async () => {
     s.ui = await kv.get('ui').catch(() => null)
     await s.init(args.includes('--resume'))
+    await updater.init()
   })()
+  const initCheck = setTimeout(() => void ready.then(() => updater.maybeAutoCheck()).catch((e) => log('首次检测更新异常：' + (e as Error).message)), UPDATE_INITIAL_DELAY_MS)
+  initCheck.unref?.()
 })
 for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, () => void quit())
 
@@ -117,6 +131,9 @@ setInterval(() => {
   tick++
   // 有人看着看板时勤一些，否则只偶尔核对
   if (Date.now() - polled < 15e3 || (sockets.size && tick % 8 === 0)) void s.look()
+  if (tick % 75 === 0) {
+    void ready.then(() => updater.maybeAutoCheck()).catch((e) => log('定时检测更新异常：' + (e as Error).message))
+  }
   if (tick % 900 === 0) {
     s.sweep()
     void s.cleanImages()

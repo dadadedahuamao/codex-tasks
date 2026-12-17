@@ -3,6 +3,7 @@ import type { Access, Change, Changes, Priority, Status, Task, TaskDefaults, Tas
 import { code, findProjects } from '../shared/util.ts'
 import type { ImagePart } from './images.ts'
 import { type Service, UserError } from './service.ts'
+import type { Updater } from './updater.ts'
 
 type Params = Record<string, any>
 export type Api = (method: string, params: Params) => Promise<unknown>
@@ -28,7 +29,7 @@ export class Feed {
     // 同一任务只取最新的一次
     for (const { seq, change } of [...this.list].reverse()) {
       if (seq <= from) break
-      const key = change[0] === 'task' || change[0] === 'removed' ? change[1].id : change[0] === 'meta' ? 'meta' : String(seq)
+      const key = change[0] === 'task' || change[0] === 'removed' ? change[1].id : change[0] === 'meta' ? 'meta' : change[0] === 'update' ? 'update' : String(seq)
       if (!seen.has(key)) out.unshift(change)
       seen.add(key)
     }
@@ -36,7 +37,7 @@ export class Feed {
   }
 }
 
-export function makeApi(s: Service, feed: Feed, saveUi: (ui: unknown) => void = () => {}): Api {
+export function makeApi(s: Service, feed: Feed, saveUi: (ui: unknown) => void = () => {}, updater?: Updater): Api {
   const table: Record<string, (p: Params) => unknown> = {
     snapshot: async () => {
       // 先取序号，读取期间的变化会再推送一次
@@ -80,6 +81,9 @@ export function makeApi(s: Service, feed: Feed, saveUi: (ui: unknown) => void = 
     'image.thumb': (p) => s.images.thumb(p.id),
     'image.read': (p) => s.images.read(p.id, Number(p.i) || 0),
     'file.locate': (p) => s.locate(p.id, p.path),
+    'update.status': () => updater?.status() ?? { phase: 'idle', currentVersion: typeof APP_VERSION === 'string' ? APP_VERSION : '1.1.0', available: false },
+    'update.check': (p) => updater?.check({ force: !!p.force, silent: !!p.silent }) ?? { phase: 'idle', currentVersion: typeof APP_VERSION === 'string' ? APP_VERSION : '1.1.0', available: false },
+    'update.install': (p) => updater?.install({ forceStandalone: !!p.forceStandalone }) ?? { phase: 'idle', currentVersion: typeof APP_VERSION === 'string' ? APP_VERSION : '1.1.0', available: false },
     'tool.create': (p) => create(s, p),
     'tool.list': (p) => list(s, p)
   }
