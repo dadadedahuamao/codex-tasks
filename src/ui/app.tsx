@@ -324,7 +324,7 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
       if (!result?.thread) throw new Error('未收到启动回执，请先查看项目中的会话，避免重复建单')
       clearSentPrompt()
       setModal((m) => m?.type === 'prompt' ? null : m)
-      say(result.opened ? '已启动建单会话，授权和提问可在看板处理' : '建单会话已启动，请在项目的会话列表中查看')
+      say(result.opened ? '已打开建单会话' : '建单会话已启动，完成后将自动打开会话')
     })
   /** 独立建单会话的答复仅更新请求区，避免作为任务插入看板 */
   const applyReply = (t: TaskView) => {

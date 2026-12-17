@@ -62,9 +62,10 @@ export function makeApi(s: Service, feed: Feed, saveUi: (ui: unknown) => void = 
         ...(typeof p.archiveChatWithTask === 'boolean' ? { archiveChatWithTask: p.archiveChatWithTask } : {}),
         ...(Object.hasOwn(p, 'taskDefaults') ? { taskDefaults: p.taskDefaults } : {})
       }),
-    // 使用与会话工具相同的模型与权限解析，刷新后再校验所选工作区
+    // 优先复用已缓存的工作区与模型列表，仅在未命中时全量刷新，避免建单前重复扫描全部 Git 仓库
     'prompt.start': async (p) => {
-      await s.refresh()
+      const hit = s.workspaces.some((item) => item.id === p.workspaceId && item.projectId === p.projectId)
+      if (!hit || !s.codex.models.length) await s.refresh()
       const defaults = s.store.settings.taskDefaults
       return s.startPrompt(p as PromptInput, { ...modelFor(s, defaults, {}), access: accessFor(defaults) })
     },
@@ -142,24 +143,39 @@ function accessFor(defaults: TaskDefaults | undefined, requested?: string): Acce
   return pick(requested?.trim()) ?? pick(defaults?.access) ?? 'full'
 }
 
+/** 按目录、项目名或最近任务偏好解析目标工作区 */
+function resolveWorkspace(s: Service, want: string, wantInput: string) {
+  const flat = (x: string) => x.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase()
+  const byPath = s.workspaces.filter((w) => want && (flat(want) + '/').startsWith(flat(w.path) + '/')).sort((a, b) => b.path.length - a.path.length)[0]
+  const named = want && !byPath ? findProjects(s.projects, want) : []
+  const exact = named.filter((x) => x.name.toLowerCase() === want.toLowerCase())
+  const pick = exact.length === 1 ? exact[0] : named.length === 1 ? named[0] : undefined
+  let lastWorkspaceId: string | undefined
+  let maxNo = -1
+  for (const t of s.store.tasks.values()) {
+    if (t.no > maxNo) {
+      maxNo = t.no
+      lastWorkspaceId = t.workspaceId
+    }
+  }
+  const w = byPath ?? (pick && s.workspaces.find((x) => x.projectId === pick.id)) ?? (wantInput ? undefined : s.workspaces.find((x) => x.id === lastWorkspaceId) ?? s.workspaces[0])
+  return { w, named }
+}
+
 /** 供会话工具调用创建任务，支持路径、项目名、已有会话绑定及默认设置 */
 async function create(s: Service, p: Params) {
-  await s.refresh()
   const rawThreadId = typeof p.threadId === 'string' && p.threadId.trim() ? p.threadId.trim() : ''
   const rawWant = String(p.project ?? '').trim()
   const wantInput = rawWant === '当前会话项目' || rawWant.toLowerCase() === 'current' ? '' : rawWant
   const inspected = rawThreadId ? await s.inspectThread(rawThreadId) : undefined
   const want = wantInput || (typeof inspected?.thread?.cwd === 'string' ? inspected.thread.cwd : '')
-  const flat = (x: string) => x.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase()
-  const snap = await s.snapshot()
-  const last = snap.prefer
-  const defaults = snap.settings.taskDefaults
-  // 目录取最长的匹配，子目录也能找到所在项目
-  const byPath = s.workspaces.filter((w) => want && (flat(want) + '/').startsWith(flat(w.path) + '/')).sort((a, b) => b.path.length - a.path.length)[0]
-  const named = want && !byPath ? findProjects(s.projects, want) : []
-  const exact = named.filter((x) => x.name.toLowerCase() === want.toLowerCase())
-  const pick = exact.length === 1 ? exact[0] : named.length === 1 ? named[0] : undefined
-  const w = byPath ?? (pick && s.workspaces.find((x) => x.projectId === pick.id)) ?? (wantInput ? undefined : s.workspaces.find((x) => x.id === last.workspaceId) ?? s.workspaces[0])
+  let matched = resolveWorkspace(s, want, wantInput)
+  if (!matched.w || !s.codex.models.length) {
+    await s.refresh()
+    matched = resolveWorkspace(s, want, wantInput)
+  }
+  const { w, named } = matched
+  const defaults = s.store.settings.taskDefaults
   if (!w) throw new UserError(`请指定项目。可选：${(named.length ? named : s.projects).slice(0, 30).map((x) => x.name).join('、') || '还没有项目，请先在 Codex 里添加'}`, 'invalid_params')
   const rawPriority = typeof p.priority === 'string' ? (p.priority as Priority) : undefined
   const priority: Priority = rawPriority && PRIORITIES.has(rawPriority) ? rawPriority : defaults?.priority ?? 'normal'

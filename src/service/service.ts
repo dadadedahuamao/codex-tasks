@@ -501,7 +501,7 @@ export class Service {
     return this.exclusive(t.id, async () => {
       let link: Link | undefined
       try {
-        link = await this.d.connect(cwd)
+        link = await this.d.connect(cwd, { allowPlugin: true })
         run.thread = await this.newSession(t, link, cwd)
         await this.begin(t, run, link, this.input(text, v.images), true)
       } catch (error) {
@@ -510,18 +510,8 @@ export class Service {
         if (error instanceof UserError) throw error
         throw new UserError('Codex 建单会话启动失败，请先检查项目会话，避免重复建单')
       }
-      this.log(`已启动建单会话：${run.thread}`)
-      // 已发送的消息不能因为跳转失败而再次提交
-      let opened = false
-      if (this.d.launch) {
-        try {
-          await this.d.launch(`codex://threads/${run.thread}`)
-          opened = true
-        } catch {
-          this.log(`建单会话已启动，但未能自动打开：${run.thread}`)
-        }
-      }
-      return { thread: run.thread, opened }
+      this.log(`已启动建单会话：${run.thread}（等待本轮结束释放写锁后自动打开）`)
+      return { thread: run.thread, opened: false }
     })
   }
 
@@ -593,14 +583,26 @@ export class Service {
       throw e
     }
   }
-  /** 结束本轮并移除建单会话中尚未答复的请求 */
-  private end(t: Task, live: Live) {
+  /** 结束本轮并移除建单会话中尚未答复的请求，建单会话正常结束后等待连接完全关闭再自动打开 */
+  private end(t: Task, live: Live, openAfterClose = false) {
     live.over = true
     live.run.request = undefined
     if (live.extra.length) live.run.unsent = live.extra
     if (this.lives.get(t.id) === live) this.lives.delete(t.id)
     if (live.prompt) this.d.post('promptRequests', this.promptRequests())
-    void live.link.close()
+    const closing = live.link.close().catch(() => {})
+    if (openAfterClose && live.prompt && live.run.thread && this.d.launch) {
+      const threadId = live.run.thread
+      const launch = this.d.launch
+      void closing.then(async () => {
+        try {
+          await launch(`codex://threads/${threadId}`)
+          this.log(`建单会话已结束并释放写锁，已自动打开会话：${threadId}`)
+        } catch {
+          this.log(`建单会话已结束，但未能自动打开：${threadId}`)
+        }
+      })
+    }
   }
 
   private hear(t: Task, live: Live, n: Note) {
@@ -634,7 +636,8 @@ export class Service {
     } else if (n.method === 'turn/completed' && (!live.turn || p.turn.id === live.turn)) {
       // 极快结束的一轮，通知可能早于请求的返回
       live.turn = r.turn = p.turn.id
-      this.end(t, live)
+      this.end(t, live, !!live.prompt)
+      if (live.prompt) return
       this.settle(t, p.turn, lastWords(live.items) || lastWords(p.turn.items))
     }
   }

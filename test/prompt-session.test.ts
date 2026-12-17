@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Feed, makeApi } from '../src/service/api.ts'
-import { setup, until } from './helpers.ts'
+import { buildAppServerArgs, type ConnectOptions } from '../src/service/codex.ts'
+import { Service } from '../src/service/service.ts'
+import { Store } from '../src/service/store.ts'
+import { memory, repo, setup, temp, until } from './helpers.ts'
+// @ts-expect-error 测试用的脚本没有类型声明
+import { connectTo, World } from './codex.mjs'
 
 test('独立建单会话在选定项目按默认配置发送文字和多图，授权后结束且不产生额外任务', async () => {
   const { s, store, world, input, sent, links, posts } = await setup()
@@ -25,13 +30,15 @@ test('独立建单会话在选定项目按默认配置发送文字和多图，�
   const start = sent('thread/start')[0]
   assert.deepEqual([start.cwd, start.projectId, start.model, start.approvalsReviewer, first.effort], [world.root, projectId, 'm-deep', 'auto_review', 'high'])
   assert.deepEqual(parts.slice(1), images.map((id) => ({ type: 'localImage', path: s.images.file(id!) })))
-  assert.deepEqual(links, ['codex://threads/' + res.thread])
+  // 会话仍在执行并持有写锁期间，不提前打开桌面端会话，避免出现「已在另一个应用中打开」
+  assert.deepEqual(links, [])
   await until(() => posts.some(([k, v]) => k === 'promptRequests' && v.length))
   const { promptRequests } = await api('snapshot', {}) as any
   assert.equal(promptRequests.length, 1)
   const pending = promptRequests[0]
   await api('task.decide', { id: pending.id, request: pending.run.request.id, decision: 'allow' })
   await until(() => !s.running && links.length)
+  assert.deepEqual(links, ['codex://threads/' + res.thread])
   assert.deepEqual((await api('snapshot', {}) as any).promptRequests, [])
   assert.equal(store.tasks.size, 0)
   assert.ok(!posts.some(([k]) => k === 'task'))
@@ -93,6 +100,60 @@ test('未配置默认设置时提示词建单与工具建单默认完全访问�
   await until(() => !s.running)
   assert.deepEqual((await api('snapshot', {}) as any).promptRequests, [])
   assert.ok(!posts.some(([k, v]) => k === 'promptRequests' && v.length > 0))
+
+  await s.dispose()
+})
+
+test('提示词建单会话保留看板插件且仅在释放连接后打开，缓存命中时不重复全量刷新', async () => {
+  assert.deepEqual(buildAppServerArgs(), ['app-server', '-c', 'plugins.codex-tasks@codex-tasks.enabled=false'])
+  assert.deepEqual(buildAppServerArgs({ allowPlugin: true }), ['app-server'])
+
+  const world = new World(repo())
+  const store = new Store(memory())
+  const connectCalls: (ConnectOptions | undefined)[] = []
+  const order: string[] = []
+  const rawConnect = connectTo(world)
+  const s = new Service({
+    store,
+    dir: temp(),
+    pace: 0.02,
+    post: () => {},
+    launch: async (url) => {
+      order.push('launch:' + url)
+    },
+    connect: async (cwd, options) => {
+      connectCalls.push(options)
+      const link = await rawConnect(cwd)
+      const origClose = link.close.bind(link)
+      link.close = async () => {
+        await origClose()
+        if (options?.allowPlugin) order.push('closed')
+      }
+      return link
+    }
+  })
+  await s.init()
+  await s.refresh()
+  const api = makeApi(s, new Feed())
+  const projectListBefore = world.log.filter((x: any[]) => x[0] === 'project/list').length
+
+  const res = await api('prompt.start', {
+    projectId: 'p1',
+    workspaceId: world.root,
+    images: [],
+    status: '待执行',
+    request: '创建一个任务'
+  }) as { thread: string; opened: boolean }
+  assert.equal(res.opened, false)
+  assert.deepEqual(connectCalls.at(-1), { allowPlugin: true })
+  assert.equal(world.log.filter((x: any[]) => x[0] === 'project/list').length, projectListBefore)
+
+  await until(() => order.some((x) => x.startsWith('launch:')))
+  assert.deepEqual(order, ['closed', 'launch:codex://threads/' + res.thread])
+
+  // 缓存命中时 tool.create 也不重复拉取全部项目
+  await api('tool.create', { title: '秒级建单', project: world.root, run: false })
+  assert.equal(world.log.filter((x: any[]) => x[0] === 'project/list').length, projectListBefore)
 
   await s.dispose()
 })

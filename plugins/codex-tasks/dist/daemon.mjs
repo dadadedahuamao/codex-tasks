@@ -1178,7 +1178,7 @@ var Service = class _Service {
     return this.exclusive(t.id, async () => {
       let link;
       try {
-        link = await this.d.connect(cwd);
+        link = await this.d.connect(cwd, { allowPlugin: true });
         run2.thread = await this.newSession(t, link, cwd);
         await this.begin(t, run2, link, this.input(text, v.images), true);
       } catch (error) {
@@ -1187,17 +1187,8 @@ var Service = class _Service {
         if (error instanceof UserError) throw error;
         throw new UserError("Codex 建单会话启动失败，请先检查项目会话，避免重复建单");
       }
-      this.log(`已启动建单会话：${run2.thread}`);
-      let opened = false;
-      if (this.d.launch) {
-        try {
-          await this.d.launch(`codex://threads/${run2.thread}`);
-          opened = true;
-        } catch {
-          this.log(`建单会话已启动，但未能自动打开：${run2.thread}`);
-        }
-      }
-      return { thread: run2.thread, opened };
+      this.log(`已启动建单会话：${run2.thread}（等待本轮结束释放写锁后自动打开）`);
+      return { thread: run2.thread, opened: false };
     });
   }
   run(id, mode) {
@@ -1268,14 +1259,27 @@ var Service = class _Service {
       throw e;
     }
   }
-  /** 结束本轮并移除建单会话中尚未答复的请求 */
-  end(t, live) {
+  /** 结束本轮并移除建单会话中尚未答复的请求，建单会话正常结束后等待连接完全关闭再自动打开 */
+  end(t, live, openAfterClose = false) {
     live.over = true;
     live.run.request = void 0;
     if (live.extra.length) live.run.unsent = live.extra;
     if (this.lives.get(t.id) === live) this.lives.delete(t.id);
     if (live.prompt) this.d.post("promptRequests", this.promptRequests());
-    void live.link.close();
+    const closing = live.link.close().catch(() => {
+    });
+    if (openAfterClose && live.prompt && live.run.thread && this.d.launch) {
+      const threadId = live.run.thread;
+      const launch2 = this.d.launch;
+      void closing.then(async () => {
+        try {
+          await launch2(`codex://threads/${threadId}`);
+          this.log(`建单会话已结束并释放写锁，已自动打开会话：${threadId}`);
+        } catch {
+          this.log(`建单会话已结束，但未能自动打开：${threadId}`);
+        }
+      });
+    }
   }
   hear(t, live, n) {
     if (live.over) return;
@@ -1304,7 +1308,8 @@ var Service = class _Service {
       else live.queue = live.queue.filter((x) => x.rpc !== p.requestId);
     } else if (n.method === "turn/completed" && (!live.turn || p.turn.id === live.turn)) {
       live.turn = r.turn = p.turn.id;
-      this.end(t, live);
+      this.end(t, live, !!live.prompt);
+      if (live.prompt) return;
       this.settle(t, p.turn, lastWords(live.items) || lastWords(p.turn.items));
     }
   }
@@ -2022,9 +2027,10 @@ function makeApi(s2, feed2, saveUi = () => {
       ...typeof p.archiveChatWithTask === "boolean" ? { archiveChatWithTask: p.archiveChatWithTask } : {},
       ...Object.hasOwn(p, "taskDefaults") ? { taskDefaults: p.taskDefaults } : {}
     }),
-    // 使用与会话工具相同的模型与权限解析，刷新后再校验所选工作区
+    // 优先复用已缓存的工作区与模型列表，仅在未命中时全量刷新，避免建单前重复扫描全部 Git 仓库
     "prompt.start": async (p) => {
-      await s2.refresh();
+      const hit = s2.workspaces.some((item) => item.id === p.workspaceId && item.projectId === p.projectId);
+      if (!hit || !s2.codex.models.length) await s2.refresh();
       const defaults = s2.store.settings.taskDefaults;
       return s2.startPrompt(p, { ...modelFor(s2, defaults, {}), access: accessFor(defaults) });
     },
@@ -2093,22 +2099,36 @@ function accessFor(defaults, requested) {
   const pick = (val) => val && ACCESS_SET2.has(val) ? val : void 0;
   return pick(requested?.trim()) ?? pick(defaults?.access) ?? "full";
 }
+function resolveWorkspace(s2, want, wantInput) {
+  const flat = (x) => x.replace(/[\\/]+/g, "/").replace(/\/$/, "").toLowerCase();
+  const byPath = s2.workspaces.filter((w2) => want && (flat(want) + "/").startsWith(flat(w2.path) + "/")).sort((a, b) => b.path.length - a.path.length)[0];
+  const named = want && !byPath ? findProjects(s2.projects, want) : [];
+  const exact = named.filter((x) => x.name.toLowerCase() === want.toLowerCase());
+  const pick = exact.length === 1 ? exact[0] : named.length === 1 ? named[0] : void 0;
+  let lastWorkspaceId;
+  let maxNo = -1;
+  for (const t of s2.store.tasks.values()) {
+    if (t.no > maxNo) {
+      maxNo = t.no;
+      lastWorkspaceId = t.workspaceId;
+    }
+  }
+  const w = byPath ?? (pick && s2.workspaces.find((x) => x.projectId === pick.id)) ?? (wantInput ? void 0 : s2.workspaces.find((x) => x.id === lastWorkspaceId) ?? s2.workspaces[0]);
+  return { w, named };
+}
 async function create(s2, p) {
-  await s2.refresh();
   const rawThreadId = typeof p.threadId === "string" && p.threadId.trim() ? p.threadId.trim() : "";
   const rawWant = String(p.project ?? "").trim();
   const wantInput = rawWant === "当前会话项目" || rawWant.toLowerCase() === "current" ? "" : rawWant;
   const inspected = rawThreadId ? await s2.inspectThread(rawThreadId) : void 0;
   const want = wantInput || (typeof inspected?.thread?.cwd === "string" ? inspected.thread.cwd : "");
-  const flat = (x) => x.replace(/[\\/]+/g, "/").replace(/\/$/, "").toLowerCase();
-  const snap = await s2.snapshot();
-  const last = snap.prefer;
-  const defaults = snap.settings.taskDefaults;
-  const byPath = s2.workspaces.filter((w2) => want && (flat(want) + "/").startsWith(flat(w2.path) + "/")).sort((a, b) => b.path.length - a.path.length)[0];
-  const named = want && !byPath ? findProjects(s2.projects, want) : [];
-  const exact = named.filter((x) => x.name.toLowerCase() === want.toLowerCase());
-  const pick = exact.length === 1 ? exact[0] : named.length === 1 ? named[0] : void 0;
-  const w = byPath ?? (pick && s2.workspaces.find((x) => x.projectId === pick.id)) ?? (wantInput ? void 0 : s2.workspaces.find((x) => x.id === last.workspaceId) ?? s2.workspaces[0]);
+  let matched = resolveWorkspace(s2, want, wantInput);
+  if (!matched.w || !s2.codex.models.length) {
+    await s2.refresh();
+    matched = resolveWorkspace(s2, want, wantInput);
+  }
+  const { w, named } = matched;
+  const defaults = s2.store.settings.taskDefaults;
   if (!w) throw new UserError(`请指定项目。可选：${(named.length ? named : s2.projects).slice(0, 30).map((x) => x.name).join("、") || "还没有项目，请先在 Codex 里添加"}`, "invalid_params");
   const rawPriority = typeof p.priority === "string" ? p.priority : void 0;
   const priority = rawPriority && PRIORITIES2.has(rawPriority) ? rawPriority : defaults?.priority ?? "normal";
@@ -2186,12 +2206,14 @@ async function locate(env = process.env) {
   }
   return void 0;
 }
-var ARGS = ["app-server", "-c", "plugins.codex-tasks@codex-tasks.enabled=false"];
+function buildAppServerArgs(options) {
+  return options?.allowPlugin ? ["app-server"] : ["app-server", "-c", "plugins.codex-tasks@codex-tasks.enabled=false"];
+}
 var TIMEOUT = 6e4;
-var connect = async (cwd) => {
+var connect = async (cwd, options) => {
   const cmd = await locate();
   if (!cmd) throw new CodexError("没有找到 Codex，请先安装 Codex 桌面端或命令行");
-  const p = spawn(cmd[0], [...cmd.slice(1), ...ARGS], { cwd, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+  const p = spawn(cmd[0], [...cmd.slice(1), ...buildAppServerArgs(options)], { cwd, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
   const waits = /* @__PURE__ */ new Map();
   const heard = [];
   const gone = [];

@@ -26,7 +26,12 @@ export interface Link {
   lost(fn: (why: string) => void): void
   close(): Promise<void>
 }
-export type Connect = (cwd?: string) => Promise<Link>
+/** 连接 app-server 时的附加选项 */
+export interface ConnectOptions {
+  /** 是否保留 codex-tasks 插件（提示词建单会话需要调用 create_task，普通任务执行保持禁用） */
+  allowPlugin?: boolean
+}
+export type Connect = (cwd?: string, options?: ConnectOptions) => Promise<Link>
 
 const exists = (f: string) => access(f).then(() => true, () => false)
 /** 桌面端把程序放在随版本变化的目录里，取最新的一个 */
@@ -64,14 +69,16 @@ export async function locate(env = process.env): Promise<string[] | undefined> {
   return undefined
 }
 
-/** 任务自己的会话里不需要再加载看板插件 */
-const ARGS = ['app-server', '-c', 'plugins.codex-tasks@codex-tasks.enabled=false']
+/** 构造 app-server 启动参数，普通任务会话禁用看板插件，提示词建单会话保留插件以原生调用 create_task */
+export function buildAppServerArgs(options?: ConnectOptions): string[] {
+  return options?.allowPlugin ? ['app-server'] : ['app-server', '-c', 'plugins.codex-tasks@codex-tasks.enabled=false']
+}
 const TIMEOUT = 6e4
 
-export const connect: Connect = async (cwd) => {
+export const connect: Connect = async (cwd, options) => {
   const cmd = await locate()
   if (!cmd) throw new CodexError('没有找到 Codex，请先安装 Codex 桌面端或命令行')
-  const p = spawn(cmd[0]!, [...cmd.slice(1), ...ARGS], { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+  const p = spawn(cmd[0]!, [...cmd.slice(1), ...buildAppServerArgs(options)], { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
   const waits = new Map<number, { ok: (v: Any) => void; no: (e: Error) => void; timer: NodeJS.Timeout }>()
   const heard: ((n: Note) => void)[] = []
   const gone: ((why: string) => void)[] = []
