@@ -574,15 +574,14 @@ export function DeleteConfirm({ targets, all, x }: { targets: TaskView[]; all: T
     </Modal>
   )
 }
-/** 退回修改或执行中实时补充要求的发送弹窗，支持 Ctrl + Enter 快捷发送 */
-export function Reject({ t, text = '', mode = 'reject', x }: { t: TaskView; text?: string; mode?: 'reject' | 'steer'; x: Actions }) {
-  const steer = mode === 'steer'
+/** 退回修改的发送弹窗，支持 Ctrl + Enter 快捷发送 */
+export function Reject({ t, text = '', x }: { t: TaskView; text?: string; x: Actions }) {
   const [v, set] = useState(text)
   const [bad, setBad] = useState(false)
   const ref = useRef<HTMLTextAreaElement>(null)
   useEffect(() => x.draft(v), [v])
   const go = () => {
-    if (v.trim()) return x.reply(t, v.trim(), steer ? '补充要求已实时发送给 Codex' : '意见已发送，Codex 继续处理')
+    if (v.trim()) return x.reply(t, v.trim(), '意见已发送，Codex 继续处理')
     setBad(true)
     ref.current!.focus()
   }
@@ -599,16 +598,14 @@ export function Reject({ t, text = '', mode = 'reject', x }: { t: TaskView; text
     </>
   )
   return (
-    <Modal title={steer ? '补充要求' : '退回修改'} width={480} onClose={x.closeModal} foot={foot}>
-      <p style={{ marginBottom: '12px' }}>
-        {steer ? '消息会实时送入当前执行中的 Codex 会话，无需停止任务。' : '意见会发送到原来的会话，Codex 收到后继续处理。'}
-      </p>
+    <Modal title="退回修改" width={480} onClose={x.closeModal} foot={foot}>
+      <p style={{ marginBottom: '12px' }}>意见会发送到原来的会话，Codex 收到后继续处理。</p>
       <textarea
         ref={ref}
         class={'inp' + (bad ? ' bad' : '')}
         rows={5}
-        aria-label={steer ? '补充要求' : '修改意见'}
-        placeholder={steer ? '输入要补充的说明、修正方向或新要求（Ctrl + Enter 发送）' : '说明哪里需要调整（Ctrl + Enter 发送）'}
+        aria-label="修改意见"
+        placeholder="说明哪里需要调整（Ctrl + Enter 发送）"
         value={v}
         onKeyDown={(e) => {
           if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !x.busy) {
@@ -623,7 +620,7 @@ export function Reject({ t, text = '', mode = 'reject', x }: { t: TaskView; text
       />
       {bad && (
         <p class="err" role="alert">
-          {steer ? '请填写补充内容' : '请填写修改意见'}
+          请填写修改意见
         </p>
       )}
     </Modal>

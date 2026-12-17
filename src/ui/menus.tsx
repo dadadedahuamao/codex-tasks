@@ -104,7 +104,7 @@ export const PrioPop = ({ t, p, x }: { t: TaskView; p: PopState; x: Actions }) =
 /** 任务右键及更多操作菜单，支持所有状态任务直接删除 */
 export function TaskMenu({ t, p, x }: { t: TaskView; p: PopState; x: Actions }) {
   const s = t.status
-  const ask = (type: 'edit' | 'run' | 'reject' | 'steer' | 'delete' | ConfirmType) => () => x.modal({ type, id: t.id })
+  const ask = (type: 'edit' | 'run' | 'reject' | 'delete' | ConfirmType) => () => x.modal({ type, id: t.id })
   const copy = () => {
     const { id: _, start: _s, due: _d, ...rest } = inputOf(t)
     // 原工作区已经移除时改用默认位置
@@ -126,11 +126,6 @@ export function TaskMenu({ t, p, x }: { t: TaskView; p: PopState; x: Actions }) 
       {s === 'todo' && (
         <MI icon="play" onClick={ask('run')}>
           执行任务
-        </MI>
-      )}
-      {s === 'running' && !t.run?.request && t.run?.thread && (
-        <MI icon="message-square" onClick={ask('steer')}>
-          补充要求
         </MI>
       )}
       {(s === 'running' || t.run?.request) && !t.run?.outside && (

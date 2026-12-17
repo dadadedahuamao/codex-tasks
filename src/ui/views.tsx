@@ -74,23 +74,11 @@ function CardActions({ t, x, compact = false }: { t: TaskView; x: Actions; compa
 
   if (t.status === 'todo') return actBtn('solo', 'play', '执行任务', () => x.modal({ type: 'run', id: t.id }))
   if (t.status === 'running') {
-    const steerBtn = (
-      <button
-        type="button"
-        class={clsOf('')}
-        disabled={busy || !r?.thread || !!r?.request}
-        title="向执行中的会话实时发送补充要求，无需停止任务"
-        onClick={stop(() => x.modal({ type: 'steer', id: t.id }))}
-      >
-        <Icon n="message-square" s />
-        <span>补充要求</span>
-      </button>
-    )
+    if (r?.outside) return openBtn('solo')
     return (
       <>
-        {!r?.outside && actBtn('danger', 'square', '停止', () => x.modal({ type: 'stop', id: t.id }))}
-        {steerBtn}
-        {r?.outside && openBtn('')}
+        {actBtn('danger', 'square', '停止', () => x.modal({ type: 'stop', id: t.id }))}
+        {openBtn('')}
       </>
     )
   }

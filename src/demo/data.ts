@@ -71,6 +71,7 @@ const seeds: Seed[] = [
     accept: [{ text: '万级日志分页响应在 300 毫秒内', done: false, images: ['log-list.png'] }, { text: '补充按时间范围筛选的回归测试', done: false }],
     createdAt: at(13, 10, 5), updatedAt: at(16, 16, 17, 20), start: day(13), due: day(16),
     run: {
+      outside: true,
       startedAt: at(16, 16, 5, 23), now: '运行 pnpm test run-log', calls: calls(1, 4, 6, 3, 5, 7, 4, 2, 6, 5, 3, 4),
       feed: [
         { at: at(16, 16, 17, 20), kind: 'run', text: '运行测试', detail: 'pnpm test run-log' },
@@ -94,6 +95,7 @@ const seeds: Seed[] = [
     desc: '修复翻页后仍显示第一页数据的问题。', accept: ac('翻页后数据与页码一致', '补充翻页回归用例'),
     createdAt: at(14, 15, 20), updatedAt: at(16, 16, 17, 2), start: day(14), due: day(16),
     run: {
+      outside: true,
       worktree: 'D:\\work\\.codex-tasks\\CDX-029', branch: 'codex/cdx-029', path: 'D:\\work\\.codex-tasks\\CDX-029',
       startedAt: at(16, 16, 12, 39), now: '修改 src/order/page.ts', calls: calls(0, 0, 0, 0, 0, 0, 0, 3, 5, 2, 6, 4),
       feed: [
