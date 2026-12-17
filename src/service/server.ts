@@ -12,7 +12,15 @@ if (home) process.env.CODEX_HOME ||= home
 const wire = new Wire(dataDir(), daemonScript(dist), APP_VERSION)
 const BOARD = `ui://codex-tasks/board-${APP_VERSION}`
 const VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
-const icon = async () => [{ src: 'data:image/svg+xml;base64,' + (await readFile(path.join(dist, '..', 'assets', 'icon.svg'))).toString('base64'), mimeType: 'image/svg+xml', sizes: ['any'] }]
+/** 读取指定侧栏 SVG 并封装为带明暗主题标记的 MCP 图标项 */
+const svgIcon = async (file: string, theme: 'light' | 'dark') => ({
+  src: 'data:image/svg+xml;base64,' + (await readFile(path.join(dist, '..', 'assets', file))).toString('base64'),
+  mimeType: 'image/svg+xml',
+  sizes: ['any'],
+  theme
+})
+/** 返回同时包含浅色与深色版本的 MCP 侧栏图标列表 */
+const icon = () => Promise.all([svgIcon('sidebar.svg', 'light'), svgIcon('sidebar-dark.svg', 'dark')])
 
 const call = (description: string) => ({ type: 'object', properties: { method: { type: 'string', description }, params: { type: 'object', additionalProperties: true } }, required: ['method'] })
 const appOnly = { ui: { resourceUri: BOARD, visibility: ['app'] } }
