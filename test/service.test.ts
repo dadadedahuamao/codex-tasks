@@ -245,15 +245,12 @@ test('打开会话', async () => {
   assert.equal(links.length, 1)
 })
 
-test('编辑、进行中任务禁止删除与停止后删除及撤销', async () => {
+test('编辑、进行中任务直接删除并中止执行及撤销', async () => {
   const { s, go, input, posts, world, sent } = await setup()
   const t = await go('慢慢做')
   const threadId = t.run!.thread!
   const { task } = await s.save(input({ id: t.id, title: '新名称', workspaceId: 'other' }))
   assert.deepEqual([task.title, task.workspaceId], ['新名称', world.root], '执行过的任务不换目录')
-  await assert.rejects(s.delete(t.id), /进行中的任务无法删除，请先停止/)
-  assert.ok(world.threads.has(threadId))
-  await s.stop(t.id)
   const delRes = await s.delete(t.id)
   assert.equal(world.owner.size, 0)
   assert.deepEqual(delRes.deletedIds, [t.id])
@@ -398,32 +395,35 @@ test('共享会话仍被活跃或已归档任务引用时保留会话，共同�
   assert.ok(world.threads.has(oldCThread))
 })
 
-test('批量删除跳过进行中任务并删除其余任务，全部进行中时拒绝', async () => {
+test('批量删除支持所有状态（含进行中），自动中止执行并清理独占会话', async () => {
   const { s, go, input, sent, world, store } = await setup()
-  const running = await go('慢慢做')
-  await until(() => /step/.test(running.run!.now))
+  const running1 = await go('慢慢做一')
+  await until(() => /step/.test(running1.run!.now))
+  const running2 = await go('慢慢做二')
+  await until(() => /step/.test(running2.run!.now))
   const done = await go('x')
   await until(() => done.status === 'pending')
   s.accept(done.id)
   const todo = (await s.save(input({ title: '待启动' }))).task
 
-  // 全部都是进行中任务时直接抛错
-  await assert.rejects(s.deleteMany([running.id]), /进行中的任务无法删除，请先停止/)
-  assert.ok(store.tasks.has(running.id))
+  // 全部都是进行中任务时可直接删除
+  const rOnly = await s.deleteMany([running1.id])
+  assert.deepEqual(rOnly.deletedIds, [running1.id])
+  assert.equal(rOnly.skipped.length, 0)
+  assert.equal(rOnly.deletedSessions, 1)
+  assert.ok(!store.tasks.has(running1.id))
+  assert.ok(!world.threads.has(running1.run!.thread!))
 
-  // 混合删除时跳过进行中任务，删除其余任务并清理其独占会话
-  const res = await s.deleteMany([running.id, done.id, todo.id])
-  assert.deepEqual(res.deletedIds, [done.id, todo.id])
-  assert.equal(res.skipped.length, 1)
-  assert.equal(res.skipped[0]!.id, running.id)
-  assert.match(res.skipped[0]!.reason, /进行中的任务无法删除/)
-  assert.equal(res.deletedSessions, 1)
-  assert.equal(sent('thread/delete').length, 1)
-  assert.equal(sent('thread/delete')[0].threadId, done.run!.thread)
-  assert.ok(store.tasks.has(running.id))
-  assert.ok(world.threads.has(running.run!.thread!))
-
-  await s.stop(running.id)
+  // 混合所有状态批量删除：进行中、已完成、未开始全部直接删除并清理各自独占会话
+  const res = await s.deleteMany([running2.id, done.id, todo.id])
+  assert.deepEqual(res.deletedIds, [running2.id, done.id, todo.id])
+  assert.equal(res.skipped.length, 0)
+  assert.equal(res.deletedSessions, 2)
+  assert.equal(sent('thread/delete').length, 3)
+  assert.ok(!store.tasks.has(running2.id))
+  assert.ok(!world.threads.has(running2.run!.thread!))
+  assert.ok(!store.tasks.has(done.id))
+  assert.ok(!store.tasks.has(todo.id))
 })
 
 test('会话删除失败时不阻断任务删除并返回错误明细，会话不存在时幂等成功', async () => {

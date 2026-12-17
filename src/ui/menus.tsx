@@ -101,7 +101,7 @@ export const PrioPop = ({ t, p, x }: { t: TaskView; p: PopState; x: Actions }) =
     ))}
   </Pop>
 )
-/** 任务右键及更多操作菜单，进行中任务禁止直接删除 */
+/** 任务右键及更多操作菜单，支持所有状态任务直接删除 */
 export function TaskMenu({ t, p, x }: { t: TaskView; p: PopState; x: Actions }) {
   const s = t.status
   const ask = (type: 'edit' | 'run' | 'reject' | 'delete' | ConfirmType) => () => x.modal({ type, id: t.id })
@@ -174,7 +174,7 @@ export function TaskMenu({ t, p, x }: { t: TaskView; p: PopState; x: Actions }) 
         </MI>
       )}
       <div class="sep" />
-      <MI icon="trash-2" danger disabled={s === 'running'} title={s === 'running' ? '进行中的任务无法删除，请先停止' : undefined} onClick={ask('delete')}>
+      <MI icon="trash-2" danger onClick={ask('delete')}>
         删除任务
       </MI>
     </Pop>

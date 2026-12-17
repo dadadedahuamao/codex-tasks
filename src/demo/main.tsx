@@ -72,22 +72,16 @@ const undoable = (t: Task, p: Partial<Task>) => {
   return { task: push(t), undo: String(undos.length - 1) }
 }
 let no = 35
-/** 演示环境模拟单个或批量任务删除，校验进行中状态并统计独占与共享会话 */
-const demoDelete = (ids: string[], single: boolean): DeleteResult => {
+/** 演示环境模拟单个或批量任务删除，支持所有状态并统计独占与共享会话 */
+const demoDelete = (ids: string[], _single: boolean): DeleteResult => {
   const unique = [...new Set(ids.filter(Boolean))]
   const skipped: DeleteSkipped[] = []
   const targets: Task[] = []
   for (const id of unique) {
     const t = tasks.find((o) => o.id === id)
     if (!t) continue
-    if (t.status === 'running') {
-      if (single) throw { code: 'conflict', message: '进行中的任务无法删除，请先停止' }
-      skipped.push({ id: t.id, code: code(t), title: t.title, reason: '进行中的任务无法删除，请先停止' })
-      continue
-    }
     targets.push(t)
   }
-  if (!targets.length && skipped.length) throw { code: 'conflict', message: '进行中的任务无法删除，请先停止' }
   const targetIds = new Set(targets.map((t) => t.id))
   const remainingThreads = new Set(tasks.filter((t) => !targetIds.has(t.id) && t.run?.thread).map((t) => t.run!.thread!))
   const exclusiveThreads = new Set<string>()

@@ -548,10 +548,10 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
   const byId = (id?: string | null) => (id ? tasks.find((t) => t.id === id) : undefined)
   db.recent = useMemo(() => recentProjects(tasks), [tasks])
   const live = useMemo(() => tasks.filter((t) => !t.archivedAt), [tasks])
-  // 自动同步清理已不存在、已归档或变为进行中的选中任务
+  // 自动同步清理已不存在或已归档的选中任务
   useEffect(() => {
     if (!selected.length) return
-    const valid = new Set(live.filter((t) => t.status !== 'running').map((t) => t.id))
+    const valid = new Set(live.map((t) => t.id))
     const next = selected.filter((id) => valid.has(id))
     if (next.length !== selected.length) setSelected(next)
   }, [live, selected])
@@ -564,9 +564,8 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
   }, [view, live.length, readOnly, selectMode])
   const list = live.filter((t) => matches(t, f))
   const selectedSet = useMemo(() => new Set(selected), [selected])
-  const selectableList = list.filter((t) => t.status !== 'running')
-  const pickedInList = selectableList.filter((t) => selectedSet.has(t.id)).length
-  const allState: TriState = !selectableList.length || pickedInList === 0 ? 'none' : pickedInList === selectableList.length ? 'all' : 'some'
+  const pickedInList = list.filter((t) => selectedSet.has(t.id)).length
+  const allState: TriState = !list.length || pickedInList === 0 ? 'none' : pickedInList === list.length ? 'all' : 'some'
   const batch: BatchState = { on: selectMode && (view === 'board' || view === 'list'), picked: selectedSet, toggle: toggleSelect, toggleMany: toggleSelectMany }
   const canBatch = phase === 'ready' && live.length > 0 && (view === 'board' || view === 'list') && !readOnly
   const nRun = live.filter((t) => t.status === 'running').length
@@ -665,10 +664,10 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
     <div class="batch-bar" role="region" aria-label="批量操作">
       <TriCheck
         state={allState}
-        disabled={!selectableList.length}
+        disabled={!list.length}
         label="全选当前结果"
-        title={selectableList.length ? '全选当前筛选结果中的可删任务' : '当前结果中没有可删除的任务'}
-        onClick={() => toggleSelectMany(selectableList.map((t) => t.id), allState !== 'all')}
+        title={list.length ? '全选当前筛选结果中的所有任务' : '当前结果中没有可选择的任务'}
+        onClick={() => toggleSelectMany(list.map((t) => t.id), allState !== 'all')}
       >
         <span>全选当前结果</span>
       </TriCheck>

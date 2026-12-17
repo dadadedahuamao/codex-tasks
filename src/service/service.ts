@@ -1183,11 +1183,10 @@ export class Service {
           if (single) throw new UserError('任务已经不存在', 'invalid_params')
           return
         }
-        if (t.status === 'running' || this.lives.has(id)) {
-          this.log(`拒绝删除进行中的任务：${code(t)}`)
-          if (single) throw new UserError('进行中的任务无法删除，请先停止', 'conflict')
-          skipped.push({ id: t.id, code: code(t), title: t.title, reason: '进行中的任务无法删除，请先停止' })
-          return
+        const live = this.lives.get(id)
+        if (live) {
+          this.log(`删除进行中任务前中止执行：${code(t)}`)
+          await this.halt(t, live)
         }
         this.clearTaskRefs(id)
         this.store.remove(id)
@@ -1229,6 +1228,7 @@ export class Service {
     for (const [sessionId, taskCode] of exclusiveThreads) {
       try {
         await this.deleteThread(sessionId)
+        this.dropPendingThreadDelete(sessionId)
         deletedSessions++
         this.log(`已清理任务 ${taskCode} 关联会话：${sessionId}`)
       } catch (e) {
@@ -1257,40 +1257,28 @@ export class Service {
     )
     return result
   }
-  /** 删除单个非进行中任务并同步清理其独占关联会话 */
+  /** 删除单个任务并同步清理其独占关联会话，支持任意状态 */
   async delete(id: string): Promise<DeleteResult> {
     this.writable()
     const t = this.need(id)
-    if (t.status === 'running' || this.lives.has(id)) {
-      this.log(`拒绝删除进行中的任务：${code(t)}`)
-      throw new UserError('进行中的任务无法删除，请先停止', 'conflict')
-    }
     this.log(`开始删除单个任务：${code(t)}`)
     return this.removeTasks([id], [], true)
   }
-  /** 批量删除任务并同步清理独占关联会话，自动跳过进行中任务 */
+  /** 批量删除任务并同步清理独占关联会话，支持所有任务状态 */
   async deleteMany(ids: string[]): Promise<DeleteResult> {
     this.writable()
     const unique = [...new Set((Array.isArray(ids) ? ids : []).filter((x): x is string => typeof x === 'string' && x.length > 0))]
     if (!unique.length) return { deletedIds: [], skipped: [], deletedSessions: 0, retainedSessions: 0, sessionFailures: [] }
 
     const targetIds: string[] = []
-    const skipped: DeleteSkipped[] = []
     for (const id of unique) {
-      const t = this.store.tasks.get(id)
-      if (!t) continue
-      if (t.status === 'running' || this.lives.has(id)) {
-        this.log(`批量删除跳过进行中的任务：${code(t)}`)
-        skipped.push({ id: t.id, code: code(t), title: t.title, reason: '进行中的任务无法删除，请先停止' })
-        continue
-      }
+      if (!this.store.tasks.has(id)) continue
       targetIds.push(id)
     }
-    if (!targetIds.length && skipped.length) throw new UserError('进行中的任务无法删除，请先停止', 'conflict')
     if (!targetIds.length) return { deletedIds: [], skipped: [], deletedSessions: 0, retainedSessions: 0, sessionFailures: [] }
 
-    this.log(`开始批量删除任务：待删 ${targetIds.length} 个，预跳过进行中 ${skipped.length} 个`)
-    return this.removeTasks(targetIds, skipped, false)
+    this.log(`开始批量删除任务：待删 ${targetIds.length} 个`)
+    return this.removeTasks(targetIds, [], false)
   }
   private imagesOf(t: Partial<Pick<Task, 'images' | 'accept'>>) {
     return [...(t.images ?? []), ...(t.accept ?? []).flatMap((a) => a?.images ?? [])]

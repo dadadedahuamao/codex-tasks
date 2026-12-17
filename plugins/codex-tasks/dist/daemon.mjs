@@ -552,6 +552,7 @@ var size = (v) => Buffer.byteLength(JSON.stringify(v));
 var Store = class {
   tasks = /* @__PURE__ */ new Map();
   settings = { autoArchiveDays: 7, archiveChatWithTask: true };
+  pendingDeleteThreads = [];
   readOnly = false;
   /** 最近一次写入失败的原因 */
   lastError = "";
@@ -579,6 +580,16 @@ var Store = class {
         ...taskDefaults ? { taskDefaults } : {}
       };
     }
+    if (Array.isArray(meta.pendingDeleteThreads)) {
+      this.pendingDeleteThreads = meta.pendingDeleteThreads.filter((x) => !!x && typeof x.threadId === "string" && x.threadId.length > 0).map((x) => ({
+        threadId: x.threadId,
+        taskCode: typeof x.taskCode === "string" ? x.taskCode : "",
+        queuedAt: typeof x.queuedAt === "number" ? x.queuedAt : Date.now(),
+        attempts: typeof x.attempts === "number" ? x.attempts : 0
+      }));
+    } else {
+      this.pendingDeleteThreads = [];
+    }
     const keys = await this.kv.keys();
     const stale = [];
     for (const key of keys.filter((k) => k.startsWith("arc:"))) {
@@ -605,8 +616,16 @@ var Store = class {
     this.saveMeta();
     return n;
   }
+  /** 持久化看板元数据、设置与待补删会话队列 */
   saveMeta() {
-    this.enqueue(() => this.kv.set("meta", { version: VERSION, nextNo: this.nextNo, settings: this.settings }));
+    this.enqueue(
+      () => this.kv.set("meta", {
+        version: VERSION,
+        nextNo: this.nextNo,
+        settings: this.settings,
+        ...this.pendingDeleteThreads.length ? { pendingDeleteThreads: this.pendingDeleteThreads } : {}
+      })
+    );
   }
   /** lazy 用于动态等高频变化，合并后写入 */
   put(t, lazy = false) {
@@ -726,6 +745,8 @@ var FILES_FOR = 8e3;
 var READER_FOR = 12e4;
 var QUEUE_WAIT = 6e4;
 var OUTSIDE_WAIT = 30 * 6e4;
+var PENDING_DELETE_TTL = 7 * DAY;
+var PENDING_DELETE_MAX_ERRORS = 5;
 var POLICY = {
   ask: { sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "user" },
   auto: { sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "auto_review" },
@@ -763,6 +784,7 @@ var Service = class _Service {
   seen = /* @__PURE__ */ new Map();
   active = /* @__PURE__ */ new Map();
   looking = false;
+  flushingDeletes = false;
   constructor(d) {
     this.d = d;
     this.now = d.now ?? Date.now;
@@ -783,12 +805,13 @@ var Service = class _Service {
   get running() {
     return this.lives.size + this.busy.size;
   }
-  /** resume 表示接管意外退出的后台，接着执行被打断的任务 */
+  /** 初始化存储、归档巡检、异常任务恢复以及待补删会话重试 */
   async init(resume = false) {
     await this.store.load();
     this.sweep();
     for (const t of this.store.tasks.values())
       if (!t.archivedAt && t.run && !t.run.outside && (t.status === "running" || t.run.request)) void this.recover(t, resume);
+    if (this.store.pendingDeleteThreads.length) void this.flushPendingThreadDeletes();
   }
   async dispose() {
     clearTimeout(this.resting);
@@ -1031,7 +1054,7 @@ var Service = class _Service {
       priority: PRIORITY.includes(v.priority) ? v.priority : "normal",
       model: v.model || void 0,
       effort: v.effort || void 0,
-      access: Object.hasOwn(POLICY, v.access) ? v.access : "ask",
+      access: Object.hasOwn(POLICY, v.access) ? v.access : "full",
       start: v.start || void 0,
       due: v.due || void 0
     };
@@ -1322,6 +1345,15 @@ var Service = class _Service {
   asked(t, live, n) {
     const a = toRequest(n.method, n.params ?? {}, `${n.params?.turnId ?? ""}:${n.id}`, live.run.path);
     if (!a) return live.link.refuse(n.id);
+    if (t.access === "full" && a.request.kind !== "question" && a.decide) {
+      const reply = a.decide(a.request.session ? "session" : "allow");
+      queueMicrotask(() => {
+        if (!live.over) live.link.answer(n.id, reply);
+      });
+      pushFeed(live.run, { at: this.now(), kind: "reply", text: "已按完全访问自动放行", detail: this.what(a) });
+      this.touch(t, true);
+      return;
+    }
     const item = { ...a, rpc: n.id };
     if (live.asked) live.queue.push(item);
     else this.show(t, live, item);
@@ -1720,6 +1752,76 @@ var Service = class _Service {
     }
     for (const [k, u] of this.undos) if (u.before.id === id) this.undos.delete(k);
   }
+  /** 将被 Codex 桌面端占用的待删会话登记到持久化队列，等待写锁释放后后台自动补删 */
+  enqueuePendingThreadDelete(threadId, taskCode) {
+    const existing = this.store.pendingDeleteThreads.find((x) => x.threadId === threadId);
+    if (existing) {
+      if (taskCode && !existing.taskCode) existing.taskCode = taskCode;
+      return;
+    }
+    this.store.pendingDeleteThreads.push({ threadId, taskCode, queuedAt: this.now(), attempts: 0 });
+    this.store.saveMeta();
+  }
+  /** 从待补删会话队列中移除指定会话并持久化元数据 */
+  dropPendingThreadDelete(threadId) {
+    const before = this.store.pendingDeleteThreads.length;
+    if (!before) return;
+    this.store.pendingDeleteThreads = this.store.pendingDeleteThreads.filter((x) => x.threadId !== threadId);
+    if (this.store.pendingDeleteThreads.length !== before) this.store.saveMeta();
+  }
+  /** 后台重试因写锁被占用而延迟删除的 Codex 会话，释放后自动完成清理 */
+  async flushPendingThreadDeletes() {
+    if (this.flushingDeletes || this.store.readOnly || !this.store.pendingDeleteThreads.length) return 0;
+    this.flushingDeletes = true;
+    let cleaned = 0;
+    try {
+      const activeThreads = /* @__PURE__ */ new Set();
+      for (const t of this.store.tasks.values()) {
+        if (t.run?.thread) activeThreads.add(t.run.thread);
+      }
+      const next = [];
+      let changed = false;
+      const now = this.now();
+      for (const item of [...this.store.pendingDeleteThreads]) {
+        if (activeThreads.has(item.threadId)) {
+          this.log(`取消延迟补删 Codex 会话 ${item.threadId}（已有任务重新引用该会话）`);
+          changed = true;
+          continue;
+        }
+        if (now - item.queuedAt > PENDING_DELETE_TTL) {
+          this.log(`放弃延迟补删 Codex 会话 ${item.threadId}（原任务 ${item.taskCode || "未知"}，等待释放已超过 7 天）`);
+          changed = true;
+          continue;
+        }
+        try {
+          await this.deleteThread(item.threadId);
+          cleaned++;
+          changed = true;
+          this.log(`后台自动补删 Codex 会话成功：${item.threadId}（原任务 ${item.taskCode || "未知"}）`);
+        } catch (e) {
+          if (occupied(e)) {
+            next.push(item);
+            continue;
+          }
+          const attempts = item.attempts + 1;
+          changed = true;
+          if (attempts >= PENDING_DELETE_MAX_ERRORS) {
+            this.log(`放弃延迟补删 Codex 会话 ${item.threadId}（连续失败 ${attempts} 次）：${textOf(e)}`);
+          } else {
+            this.log(`后台补删 Codex 会话失败（第 ${attempts} 次，稍后重试）：${item.threadId} - ${textOf(e)}`);
+            next.push({ ...item, attempts });
+          }
+        }
+      }
+      if (changed) {
+        this.store.pendingDeleteThreads = next;
+        this.store.saveMeta();
+      }
+    } finally {
+      this.flushingDeletes = false;
+    }
+    return cleaned;
+  }
   /** 执行任务删除及关联独占会话清理的核心逻辑，绝不删除项目代码、工作目录或工作树 */
   async removeTasks(ids, initialSkipped, single) {
     const deletedIds = [];
@@ -1733,11 +1835,10 @@ var Service = class _Service {
           if (single) throw new UserError("任务已经不存在", "invalid_params");
           return;
         }
-        if (t.status === "running" || this.lives.has(id)) {
-          this.log(`拒绝删除进行中的任务：${code(t)}`);
-          if (single) throw new UserError("进行中的任务无法删除，请先停止", "conflict");
-          skipped.push({ id: t.id, code: code(t), title: t.title, reason: "进行中的任务无法删除，请先停止" });
-          return;
+        const live = this.lives.get(id);
+        if (live) {
+          this.log(`删除进行中任务前中止执行：${code(t)}`);
+          await this.halt(t, live);
         }
         this.clearTaskRefs(id);
         this.store.remove(id);
@@ -1770,16 +1871,24 @@ var Service = class _Service {
       }
     }
     let deletedSessions = 0;
+    let queuedSessions = 0;
     const sessionFailures = [];
     for (const [sessionId, taskCode] of exclusiveThreads) {
       try {
         await this.deleteThread(sessionId);
+        this.dropPendingThreadDelete(sessionId);
         deletedSessions++;
         this.log(`已清理任务 ${taskCode} 关联会话：${sessionId}`);
       } catch (e) {
         const message = textOf(e);
-        this.log(`清理任务 ${taskCode} 关联会话失败（${sessionId}）：${message}`);
-        sessionFailures.push({ sessionId, taskCode, message });
+        if (occupied(e)) {
+          this.enqueuePendingThreadDelete(sessionId, taskCode);
+          queuedSessions++;
+          this.log(`任务 ${taskCode} 关联会话正被 Codex 打开，已加入后台自动补删队列（${sessionId}）：${message}`);
+        } else {
+          this.log(`清理任务 ${taskCode} 关联会话失败（${sessionId}）：${message}`);
+          sessionFailures.push({ sessionId, taskCode, message });
+        }
       }
     }
     const result = {
@@ -1787,45 +1896,34 @@ var Service = class _Service {
       skipped,
       deletedSessions,
       retainedSessions: retainedThreads.size,
+      ...queuedSessions > 0 ? { queuedSessions } : {},
       sessionFailures
     };
     this.log(
-      `任务删除汇总：已删任务 ${result.deletedIds.length} 个，跳过 ${result.skipped.length} 个，已删会话 ${result.deletedSessions} 个，保留共享会话 ${result.retainedSessions} 个，会话清理失败 ${result.sessionFailures.length} 个`
+      `任务删除汇总：已删任务 ${result.deletedIds.length} 个，跳过 ${result.skipped.length} 个，已删会话 ${result.deletedSessions} 个，延迟补删会话 ${queuedSessions} 个，保留共享会话 ${result.retainedSessions} 个，会话清理失败 ${result.sessionFailures.length} 个`
     );
     return result;
   }
-  /** 删除单个非进行中任务并同步清理其独占关联会话 */
+  /** 删除单个任务并同步清理其独占关联会话，支持任意状态 */
   async delete(id) {
     this.writable();
     const t = this.need(id);
-    if (t.status === "running" || this.lives.has(id)) {
-      this.log(`拒绝删除进行中的任务：${code(t)}`);
-      throw new UserError("进行中的任务无法删除，请先停止", "conflict");
-    }
     this.log(`开始删除单个任务：${code(t)}`);
     return this.removeTasks([id], [], true);
   }
-  /** 批量删除任务并同步清理独占关联会话，自动跳过进行中任务 */
+  /** 批量删除任务并同步清理独占关联会话，支持所有任务状态 */
   async deleteMany(ids) {
     this.writable();
     const unique = [...new Set((Array.isArray(ids) ? ids : []).filter((x) => typeof x === "string" && x.length > 0))];
     if (!unique.length) return { deletedIds: [], skipped: [], deletedSessions: 0, retainedSessions: 0, sessionFailures: [] };
     const targetIds = [];
-    const skipped = [];
     for (const id of unique) {
-      const t = this.store.tasks.get(id);
-      if (!t) continue;
-      if (t.status === "running" || this.lives.has(id)) {
-        this.log(`批量删除跳过进行中的任务：${code(t)}`);
-        skipped.push({ id: t.id, code: code(t), title: t.title, reason: "进行中的任务无法删除，请先停止" });
-        continue;
-      }
+      if (!this.store.tasks.has(id)) continue;
       targetIds.push(id);
     }
-    if (!targetIds.length && skipped.length) throw new UserError("进行中的任务无法删除，请先停止", "conflict");
     if (!targetIds.length) return { deletedIds: [], skipped: [], deletedSessions: 0, retainedSessions: 0, sessionFailures: [] };
-    this.log(`开始批量删除任务：待删 ${targetIds.length} 个，预跳过进行中 ${skipped.length} 个`);
-    return this.removeTasks(targetIds, skipped, false);
+    this.log(`开始批量删除任务：待删 ${targetIds.length} 个`);
+    return this.removeTasks(targetIds, [], false);
   }
   imagesOf(t) {
     return [...t.images ?? [], ...(t.accept ?? []).flatMap((a) => a?.images ?? [])];
@@ -1993,7 +2091,7 @@ function modelFor(s2, defaults, requested) {
 }
 function accessFor(defaults, requested) {
   const pick = (val) => val && ACCESS_SET2.has(val) ? val : void 0;
-  return pick(requested?.trim()) ?? pick(defaults?.access) ?? "ask";
+  return pick(requested?.trim()) ?? pick(defaults?.access) ?? "full";
 }
 async function create(s2, p) {
   await s2.refresh();
@@ -3312,6 +3410,9 @@ var tick = 0;
 setInterval(() => {
   tick++;
   if (Date.now() - polled < 15e3 || sockets.size && tick % 8 === 0) void s.look();
+  if (tick % 5 === 0 && store.pendingDeleteThreads.length) {
+    void ready.then(() => s.flushPendingThreadDeletes()).catch((e) => log("后台补删会话异常：" + e.message));
+  }
   if (tick % 75 === 0) {
     void ready.then(() => updater.maybeAutoCheck()).catch((e) => log("定时检测更新异常：" + e.message));
   }
