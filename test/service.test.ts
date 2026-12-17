@@ -332,6 +332,82 @@ test('同步归档会话默认开启，兼容旧配置，且联动 Codex 会话�
   assert.ok(world.threads.has(threadId))
 })
 
+test('会话在别处打开时保留归档待办，后台重启后继续重试直到成功', async () => {
+  const a = await setup()
+  const t = await a.go('x')
+  await until(() => t.status === 'pending')
+  const thread = t.run!.thread!
+  a.s.accept(t.id)
+  // 模拟 Codex 桌面端正打开着这个会话
+  const other = {}
+  a.world.owner.set(thread, other)
+  a.s.archive(t.id)
+  await until(() => a.sent('thread/archive').length === 1)
+  await wait()
+  assert.equal(a.task(t.id).run!.archiving?.to, true)
+  a.s.retryThreadArchives()
+  await wait()
+  assert.equal(a.sent('thread/archive').length, 1, '未到重试时间不重复执行')
+  a.clock.t += 21e3
+  a.s.retryThreadArchives()
+  await until(() => a.sent('thread/archive').length === 2)
+  await a.s.dispose()
+
+  a.world.owner.delete(thread)
+  const b = await setup({ kv: a.kv, dir: a.dir, world: a.world, now: a.clock.t })
+  assert.equal(b.task(t.id).run!.archiving?.to, true, '待办随任务保存')
+  b.s.retryThreadArchives()
+  await until(() => a.world.threads.get(thread).archived)
+  await until(() => !b.task(t.id).run!.archiving)
+  const times = b.sent('thread/archive').length
+  b.clock.t += DAY
+  b.s.retryThreadArchives()
+  await wait()
+  assert.equal(b.sent('thread/archive').length, times, '成功后不再执行')
+})
+
+test('占用期间撤销归档以最后一次为准，重复处理视为完成，共用会话等最后一个任务归档', async () => {
+  const { s, go, task, world, clock, sent } = await setup()
+  const t = await go('x')
+  await until(() => t.status === 'pending')
+  const thread = t.run!.thread!
+  s.accept(t.id)
+  world.owner.set(thread, {})
+  const { undo } = s.archive(t.id)
+  await wait()
+  s.undo(undo)
+  await until(() => !task(t.id).run!.archiving)
+  world.owner.delete(thread)
+  clock.t += DAY
+  s.retryThreadArchives()
+  await wait()
+  assert.ok(!world.threads.get(thread).archived, '已撤销的归档不得再执行')
+
+  // 另一个任务共用同一会话
+  const u = await go('y')
+  await until(() => u.status === 'pending')
+  u.run!.thread = thread
+  s.accept(u.id)
+  s.archive(t.id)
+  await until(() => !task(t.id).run!.archiving)
+  assert.ok(!world.threads.get(thread).archived)
+  s.archive(u.id)
+  await until(() => world.threads.get(thread).archived)
+
+  // 一直失败超过七天后放弃
+  const v = await go('z')
+  await until(() => v.status === 'pending')
+  s.accept(v.id)
+  world.fail = { 'thread/archive': 'disk error' }
+  s.archive(v.id)
+  await wait()
+  assert.ok(task(v.id).run!.archiving)
+  clock.t += 8 * DAY
+  const n = sent('thread/archive').length
+  s.retryThreadArchives()
+  await until(() => sent('thread/archive').length > n && !task(v.id).run!.archiving)
+})
+
 test('批量删除同步清理独占会话且不影响归档或未删除任务', async () => {
   const { s, go, input, sent, world, store } = await setup()
   const t1 = await go('x')

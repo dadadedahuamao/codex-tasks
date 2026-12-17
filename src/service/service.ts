@@ -66,6 +66,10 @@ const OUTSIDE_WAIT = 30 * 6e4
 const PENDING_DELETE_TTL = 7 * DAY
 /** 非写锁占用类错误允许连续重试的最大次数 */
 const PENDING_DELETE_MAX_ERRORS = 5
+/** 会话归档失败后的重试间隔：第一小时内每 20 秒一次，之后每 10 分钟一次，七天后放弃 */
+const ARCHIVE_RETRY = 2e4
+const ARCHIVE_RETRY_SLOW = 10 * 6e4
+const ARCHIVE_GIVE_UP = 7 * DAY
 /** 三种权限对应的沙盒和审批方式 */
 const POLICY: Record<Access, { sandbox: string; approvalPolicy: string; approvalsReviewer: string }> = {
   ask: { sandbox: 'workspace-write', approvalPolicy: 'on-request', approvalsReviewer: 'user' },
@@ -107,6 +111,10 @@ export class Service {
   private active = new Map<string, number>()
   private looking = false
   private flushingDeletes = false
+  /** 会话归档依次执行，避免归档和撤销交错 */
+  private archiveJobs: Promise<void> = Promise.resolve()
+  /** 下次重试会话归档的时间，排队或执行中为无穷大 */
+  private archiveRetryAt = new Map<string, number>()
 
   constructor(d: Deps) {
     this.d = d
@@ -1062,18 +1070,61 @@ export class Service {
     void this.syncThreadArchive(t, false)
     return { task: view }
   }
-  /** 按同步归档会话开关联动调用 Codex thread/archive 或 thread/unarchive，异常仅记录日志不阻断任务状态流转 */
+  /** 按同步归档会话开关记下要归档或取消归档的会话并立即尝试一次，待办随任务保存，后台重启后继续 */
   private async syncThreadArchive(t: Task, archived: boolean) {
-    if (!this.store.settings.archiveChatWithTask) return
-    const threadId = t.run?.thread
-    if (!threadId) return
-    const method = archived ? 'thread/archive' : 'thread/unarchive'
-    try {
-      await this.read(method, { threadId })
-      this.log(`已随任务 ${code(t)} 同步${archived ? '归档' : '取消归档'} Codex 会话：${threadId}`)
-    } catch (e) {
-      this.log(`随任务 ${code(t)} 同步${archived ? '归档' : '取消归档'} Codex 会话失败：${textOf(e)}`)
-    }
+    if (!this.store.settings.archiveChatWithTask || !t.run?.thread) return
+    t.run.archiving = { to: archived, since: this.now() }
+    this.store.put(t)
+    await this.queueThreadArchive(t.id, true)
+  }
+  /** 将任务的会话归档待办排入队列，first 表示首次尝试，失败时记录原因 */
+  private queueThreadArchive(id: string, first = false) {
+    this.archiveRetryAt.set(id, Infinity)
+    this.archiveJobs = this.archiveJobs.then(() => this.applyThreadArchive(id, first)).catch((e) => this.log('同步 Codex 会话归档异常：' + textOf(e)))
+    return this.archiveJobs
+  }
+  /** 执行任务当前的会话归档待办，失败时保留待办等待重试，完成或放弃后清除 */
+  private async applyThreadArchive(id: string, first: boolean) {
+    const t = this.store.tasks.get(id)
+    const threadId = t?.run?.thread
+    const want = t?.run?.archiving
+    if (!t || !threadId || !want) return void this.archiveRetryAt.delete(id)
+    const what = `任务 ${code(t)} 的 Codex 会话 ${threadId}`
+    const verb = want.to ? '归档' : '取消归档'
+    let note: string
+    if (!this.store.settings.archiveChatWithTask) note = `「同步归档会话」已关闭，不再${verb}${what}`
+    else if (want.to && [...this.store.tasks.values()].some((o) => o.id !== id && !o.archivedAt && o.run?.thread === threadId))
+      note = `${what}仍被其他未归档任务使用，暂不归档`
+    else
+      try {
+        await this.read(want.to ? 'thread/archive' : 'thread/unarchive', { threadId })
+        note = `已同步${verb}${what}`
+      } catch (e) {
+        // 已经是目标状态或会话已被删除时，Codex 都回复找不到
+        if (/no (?:archived )?rollout found|not[_\s-]*found|no such thread|does not exist/i.test(textOf(e))) note = `${what}无需${verb}，已经处理过或会话不存在`
+        else {
+          const waited = this.now() - want.since
+          if (waited < ARCHIVE_GIVE_UP) {
+            if (first) this.log(`${what}暂时无法${verb}，${occupied(e) ? '会话正在别处打开，' : ''}稍后自动重试：${textOf(e)}`)
+            this.archiveRetryAt.set(id, this.now() + (waited < 36e5 ? ARCHIVE_RETRY : ARCHIVE_RETRY_SLOW))
+            return
+          }
+          note = `放弃${verb}${what}，已重试超过 7 天：${textOf(e)}`
+        }
+      }
+    this.log(note)
+    // 执行期间可能已经撤销或再次归档，只清除本次处理的待办
+    const cur = this.store.tasks.get(id)
+    if (cur?.run?.archiving !== want) return
+    cur.run.archiving = undefined
+    this.archiveRetryAt.delete(id)
+    this.store.put(cur)
+  }
+  /** 重试到期的会话归档待办，包括后台重启前遗留的 */
+  retryThreadArchives() {
+    if (this.store.readOnly) return
+    for (const t of this.store.tasks.values())
+      if (t.run?.archiving && (this.archiveRetryAt.get(t.id) ?? 0) <= this.now()) void this.queueThreadArchive(t.id)
   }
   /** 调用 Codex app-server 删除指定会话，若会话已不存在则幂等视为已清理 */
   private async deleteThread(threadId: string) {
@@ -1101,6 +1152,7 @@ export class Service {
       this.filing.delete(id)
     }
     for (const [k, u] of this.undos) if (u.before.id === id) this.undos.delete(k)
+    this.archiveRetryAt.delete(id)
   }
   /** 将被 Codex 桌面端占用的待删会话登记到持久化队列，等待写锁释放后后台自动补删 */
   private enqueuePendingThreadDelete(threadId: string, taskCode: string) {

@@ -134,6 +134,7 @@ setInterval(() => {
   if (tick % 5 === 0 && store.pendingDeleteThreads.length) {
     void ready.then(() => s.flushPendingThreadDeletes()).catch((e) => log('后台补删会话异常：' + (e as Error).message))
   }
+  if (tick % 5 === 0) void ready.then(() => s.retryThreadArchives()).catch((e) => log('后台重试会话归档异常：' + (e as Error).message))
   if (tick % 75 === 0) {
     void ready.then(() => updater.maybeAutoCheck()).catch((e) => log('定时检测更新异常：' + (e as Error).message))
   }

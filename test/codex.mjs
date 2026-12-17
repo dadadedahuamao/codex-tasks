@@ -79,11 +79,16 @@ export class Conn {
       case 'thread/name/set':
         w.threads.get(p.threadId).name = p.name
         return {}
-      case 'thread/archive':
-        if (w.threads.get(p.threadId)) w.threads.get(p.threadId).archived = true
+      case 'thread/archive': {
+        if (!w.threads.get(p.threadId) || w.threads.get(p.threadId).archived) throw new Error(`no rollout found for thread id ${p.threadId}`)
+        const who = w.owner.get(p.threadId)
+        if (who && who !== this) throw new Error(`thread ${p.threadId} already has an active writer`)
+        w.threads.get(p.threadId).archived = true
         return {}
+      }
       case 'thread/unarchive':
-        if (w.threads.get(p.threadId)) w.threads.get(p.threadId).archived = false
+        if (!w.threads.get(p.threadId)?.archived) throw new Error(`no archived rollout found for thread id ${p.threadId}`)
+        w.threads.get(p.threadId).archived = false
         return {}
       case 'thread/delete': {
         const id = p.threadId

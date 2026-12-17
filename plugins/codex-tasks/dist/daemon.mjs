@@ -747,6 +747,9 @@ var QUEUE_WAIT = 6e4;
 var OUTSIDE_WAIT = 30 * 6e4;
 var PENDING_DELETE_TTL = 7 * DAY;
 var PENDING_DELETE_MAX_ERRORS = 5;
+var ARCHIVE_RETRY = 2e4;
+var ARCHIVE_RETRY_SLOW = 10 * 6e4;
+var ARCHIVE_GIVE_UP = 7 * DAY;
 var POLICY = {
   ask: { sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "user" },
   auto: { sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "auto_review" },
@@ -785,6 +788,10 @@ var Service = class _Service {
   active = /* @__PURE__ */ new Map();
   looking = false;
   flushingDeletes = false;
+  /** 会话归档依次执行，避免归档和撤销交错 */
+  archiveJobs = Promise.resolve();
+  /** 下次重试会话归档的时间，排队或执行中为无穷大 */
+  archiveRetryAt = /* @__PURE__ */ new Map();
   constructor(d) {
     this.d = d;
     this.now = d.now ?? Date.now;
@@ -1717,18 +1724,59 @@ var Service = class _Service {
     void this.syncThreadArchive(t, false);
     return { task: view };
   }
-  /** 按同步归档会话开关联动调用 Codex thread/archive 或 thread/unarchive，异常仅记录日志不阻断任务状态流转 */
+  /** 按同步归档会话开关记下要归档或取消归档的会话并立即尝试一次，待办随任务保存，后台重启后继续 */
   async syncThreadArchive(t, archived) {
-    if (!this.store.settings.archiveChatWithTask) return;
-    const threadId = t.run?.thread;
-    if (!threadId) return;
-    const method = archived ? "thread/archive" : "thread/unarchive";
-    try {
-      await this.read(method, { threadId });
-      this.log(`已随任务 ${code(t)} 同步${archived ? "归档" : "取消归档"} Codex 会话：${threadId}`);
-    } catch (e) {
-      this.log(`随任务 ${code(t)} 同步${archived ? "归档" : "取消归档"} Codex 会话失败：${textOf(e)}`);
-    }
+    if (!this.store.settings.archiveChatWithTask || !t.run?.thread) return;
+    t.run.archiving = { to: archived, since: this.now() };
+    this.store.put(t);
+    await this.queueThreadArchive(t.id, true);
+  }
+  /** 将任务的会话归档待办排入队列，first 表示首次尝试，失败时记录原因 */
+  queueThreadArchive(id, first = false) {
+    this.archiveRetryAt.set(id, Infinity);
+    this.archiveJobs = this.archiveJobs.then(() => this.applyThreadArchive(id, first)).catch((e) => this.log("同步 Codex 会话归档异常：" + textOf(e)));
+    return this.archiveJobs;
+  }
+  /** 执行任务当前的会话归档待办，失败时保留待办等待重试，完成或放弃后清除 */
+  async applyThreadArchive(id, first) {
+    const t = this.store.tasks.get(id);
+    const threadId = t?.run?.thread;
+    const want = t?.run?.archiving;
+    if (!t || !threadId || !want) return void this.archiveRetryAt.delete(id);
+    const what = `任务 ${code(t)} 的 Codex 会话 ${threadId}`;
+    const verb = want.to ? "归档" : "取消归档";
+    let note;
+    if (!this.store.settings.archiveChatWithTask) note = `「同步归档会话」已关闭，不再${verb}${what}`;
+    else if (want.to && [...this.store.tasks.values()].some((o) => o.id !== id && !o.archivedAt && o.run?.thread === threadId))
+      note = `${what}仍被其他未归档任务使用，暂不归档`;
+    else
+      try {
+        await this.read(want.to ? "thread/archive" : "thread/unarchive", { threadId });
+        note = `已同步${verb}${what}`;
+      } catch (e) {
+        if (/no (?:archived )?rollout found|not[_\s-]*found|no such thread|does not exist/i.test(textOf(e))) note = `${what}无需${verb}，已经处理过或会话不存在`;
+        else {
+          const waited = this.now() - want.since;
+          if (waited < ARCHIVE_GIVE_UP) {
+            if (first) this.log(`${what}暂时无法${verb}，${occupied(e) ? "会话正在别处打开，" : ""}稍后自动重试：${textOf(e)}`);
+            this.archiveRetryAt.set(id, this.now() + (waited < 36e5 ? ARCHIVE_RETRY : ARCHIVE_RETRY_SLOW));
+            return;
+          }
+          note = `放弃${verb}${what}，已重试超过 7 天：${textOf(e)}`;
+        }
+      }
+    this.log(note);
+    const cur = this.store.tasks.get(id);
+    if (cur?.run?.archiving !== want) return;
+    cur.run.archiving = void 0;
+    this.archiveRetryAt.delete(id);
+    this.store.put(cur);
+  }
+  /** 重试到期的会话归档待办，包括后台重启前遗留的 */
+  retryThreadArchives() {
+    if (this.store.readOnly) return;
+    for (const t of this.store.tasks.values())
+      if (t.run?.archiving && (this.archiveRetryAt.get(t.id) ?? 0) <= this.now()) void this.queueThreadArchive(t.id);
   }
   /** 调用 Codex app-server 删除指定会话，若会话已不存在则幂等视为已清理 */
   async deleteThread(threadId) {
@@ -1756,6 +1804,7 @@ var Service = class _Service {
       this.filing.delete(id);
     }
     for (const [k, u] of this.undos) if (u.before.id === id) this.undos.delete(k);
+    this.archiveRetryAt.delete(id);
   }
   /** 将被 Codex 桌面端占用的待删会话登记到持久化队列，等待写锁释放后后台自动补删 */
   enqueuePendingThreadDelete(threadId, taskCode) {
@@ -3460,6 +3509,7 @@ setInterval(() => {
   if (tick % 5 === 0 && store.pendingDeleteThreads.length) {
     void ready.then(() => s.flushPendingThreadDeletes()).catch((e) => log("后台补删会话异常：" + e.message));
   }
+  if (tick % 5 === 0) void ready.then(() => s.retryThreadArchives()).catch((e) => log("后台重试会话归档异常：" + e.message));
   if (tick % 75 === 0) {
     void ready.then(() => updater.maybeAutoCheck()).catch((e) => log("定时检测更新异常：" + e.message));
   }
