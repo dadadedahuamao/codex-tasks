@@ -451,3 +451,72 @@ test('会话删除失败时不阻断任务删除并返回错误明细，会话�
   assert.equal(r2.deletedSessions, 1)
   assert.equal(r2.sessionFailures.length, 0)
 })
+
+test('新建任务默认设置持久化并在会话建单 tool.create 中生效且允许显式覆盖', async () => {
+  const { s, store, kv, world } = await setup()
+  const { Feed, makeApi } = await import('../src/service/api.ts')
+  const api = makeApi(s, new Feed())
+  s.codex = {
+    ready: true,
+    model: 'gpt-6-luna',
+    effort: 'medium',
+    models: [
+      { id: 'gpt-6-luna', name: 'GPT-6-Luna', efforts: ['low', 'medium', 'high', 'xhigh'], effort: 'medium' },
+      { id: 'gpt-5.6-luna', name: 'GPT-5.6-Luna', efforts: ['low', 'medium', 'high'], effort: 'medium' }
+    ]
+  }
+  assert.equal(store.settings.taskDefaults, undefined)
+
+  // 保存默认设置并保留已有归档配置
+  const saved = await api('settings.save', {
+    taskDefaults: { model: 'gpt-6-luna', effort: 'high', access: 'auto', priority: 'high' }
+  })
+  assert.deepEqual(saved, {
+    autoArchiveDays: 7,
+    archiveChatWithTask: true,
+    taskDefaults: { model: 'gpt-6-luna', effort: 'high', access: 'auto', priority: 'high' }
+  })
+
+  // 仅修改归档天数时，默认配置保持不变
+  const afterArchive = await api('settings.save', { autoArchiveDays: 30 })
+  assert.deepEqual((afterArchive as any).taskDefaults, { model: 'gpt-6-luna', effort: 'high', access: 'auto', priority: 'high' })
+
+  // 重启重新加载后，默认配置仍然保留
+  await store.flush()
+  const { Store } = await import('../src/service/store.ts')
+  const reopened = new Store(kv)
+  await reopened.load()
+  assert.deepEqual(reopened.settings.taskDefaults, { model: 'gpt-6-luna', effort: 'high', access: 'auto', priority: 'high' })
+
+  // 会话建单未指定项自动使用默认设置
+  await api('tool.create', { title: '默认设置建单', project: world.root, run: false })
+  const t1 = [...store.tasks.values()].find((t) => t.title === '默认设置建单')!
+  assert.equal(t1.model, 'gpt-6-luna')
+  assert.equal(t1.effort, 'high')
+  assert.equal(t1.access, 'auto')
+  assert.equal(t1.priority, 'high')
+
+  // 会话建单显式传参仅影响当前任务，不改写默认设置
+  await api('tool.create', {
+    title: '显式覆盖建单',
+    project: world.root,
+    model: 'gpt-5.6-luna',
+    effort: 'low',
+    access: 'full',
+    priority: 'urgent',
+    run: false
+  })
+  const t2 = [...store.tasks.values()].find((t) => t.title === '显式覆盖建单')!
+  assert.equal(t2.model, 'gpt-5.6-luna')
+  assert.equal(t2.effort, 'low')
+  assert.equal(t2.access, 'full')
+  assert.equal(t2.priority, 'urgent')
+
+  // 再次默认建单仍沿用已保存默认设置
+  await api('tool.create', { title: '再次默认建单', project: world.root, run: false })
+  const t3 = [...store.tasks.values()].find((t) => t.title === '再次默认建单')!
+  assert.equal(t3.model, 'gpt-6-luna')
+  assert.equal(t3.effort, 'high')
+  assert.equal(t3.access, 'auto')
+  assert.equal(t3.priority, 'high')
+})

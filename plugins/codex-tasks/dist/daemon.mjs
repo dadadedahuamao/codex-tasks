@@ -506,6 +506,193 @@ function explain(e) {
   return [why, raw].filter(Boolean).join("\n") || "Codex 没有说明失败原因。";
 }
 
+// src/service/store.ts
+var PRIORITIES = /* @__PURE__ */ new Set(["urgent", "high", "normal", "low"]);
+var ACCESS_SET = /* @__PURE__ */ new Set(["ask", "auto", "full"]);
+function normalizeTaskDefaults(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return void 0;
+  const src = raw;
+  const model = typeof src.model === "string" && src.model.trim() ? src.model.trim() : void 0;
+  const effort = typeof src.effort === "string" && src.effort.trim() ? src.effort.trim() : void 0;
+  const rawAccess = typeof src.access === "string" ? src.access : void 0;
+  const access2 = rawAccess && ACCESS_SET.has(rawAccess) ? rawAccess : void 0;
+  const rawPriority = typeof src.priority === "string" ? src.priority : void 0;
+  const priority = rawPriority && PRIORITIES.has(rawPriority) ? rawPriority : void 0;
+  if (!model && !effort && !access2 && !priority) return void 0;
+  return {
+    ...model ? { model } : {},
+    ...effort ? { effort } : {},
+    ...access2 ? { access: access2 } : {},
+    ...priority ? { priority } : {}
+  };
+}
+var VERSION = 1;
+var CHUNK = 150 * 1024;
+var LAZY = 2e3;
+var size = (v) => Buffer.byteLength(JSON.stringify(v));
+var Store = class {
+  tasks = /* @__PURE__ */ new Map();
+  settings = { autoArchiveDays: 7, archiveChatWithTask: true };
+  readOnly = false;
+  /** 最近一次写入失败的原因 */
+  lastError = "";
+  nextNo = 1;
+  chunks = /* @__PURE__ */ new Map();
+  queue = Promise.resolve();
+  timers = /* @__PURE__ */ new Map();
+  /** 写入失败、等待重试的任务 */
+  dirty = /* @__PURE__ */ new Set();
+  kv;
+  log;
+  constructor(kv2, log2 = () => {
+  }) {
+    this.kv = kv2;
+    this.log = log2;
+  }
+  async load() {
+    const meta = await this.kv.get("meta") ?? {};
+    if ((meta.version ?? VERSION) > VERSION) this.readOnly = true;
+    if (meta.settings) {
+      const taskDefaults = normalizeTaskDefaults(meta.settings.taskDefaults);
+      this.settings = {
+        autoArchiveDays: typeof meta.settings.autoArchiveDays === "number" ? meta.settings.autoArchiveDays : this.settings.autoArchiveDays,
+        archiveChatWithTask: typeof meta.settings.archiveChatWithTask === "boolean" ? meta.settings.archiveChatWithTask : true,
+        ...taskDefaults ? { taskDefaults } : {}
+      };
+    }
+    const keys = await this.kv.keys();
+    const stale = [];
+    for (const key of keys.filter((k) => k.startsWith("arc:"))) {
+      const list2 = await this.kv.get(key) ?? [];
+      this.chunks.set(key, list2.map((t) => t.id));
+      for (const t of list2) this.tasks.set(t.id, t);
+    }
+    for (const key of keys.filter((k) => k.startsWith("task:"))) {
+      const t = await this.kv.get(key);
+      if (!t?.id) continue;
+      const old = this.tasks.get(t.id);
+      if (old && old.updatedAt > t.updatedAt) {
+        stale.push(async () => void await this.kv.delete(key));
+        continue;
+      }
+      if (old) stale.push(() => this.dropFromChunk(t.id));
+      this.tasks.set(t.id, t);
+    }
+    this.nextNo = Math.max(meta.nextNo ?? 1, 1 + Math.max(0, ...[...this.tasks.values()].map((t) => t.no)));
+    if (!this.readOnly) for (const fn of stale) this.enqueue(fn);
+  }
+  takeNo() {
+    const n = this.nextNo++;
+    this.saveMeta();
+    return n;
+  }
+  saveMeta() {
+    this.enqueue(() => this.kv.set("meta", { version: VERSION, nextNo: this.nextNo, settings: this.settings }));
+  }
+  /** lazy 用于动态等高频变化，合并后写入 */
+  put(t, lazy = false) {
+    this.tasks.set(t.id, t);
+    if (lazy) {
+      if (!this.timers.has(t.id)) {
+        const timer = setTimeout(() => {
+          this.timers.delete(t.id);
+          this.write(t.id);
+        }, LAZY);
+        timer.unref?.();
+        this.timers.set(t.id, timer);
+      }
+      return;
+    }
+    this.cancel(t.id);
+    this.write(t.id);
+  }
+  remove(id) {
+    this.cancel(id);
+    this.tasks.delete(id);
+    this.enqueue(async () => {
+      await this.dropFromChunk(id);
+      await this.kv.delete("task:" + id);
+    });
+  }
+  /** 等全部写入完成。仍在合并等待中的先写出 */
+  async flush() {
+    for (const id of [...this.timers.keys()]) {
+      this.cancel(id);
+      this.write(id);
+    }
+    await this.queue;
+  }
+  cancel(id) {
+    clearTimeout(this.timers.get(id));
+    this.timers.delete(id);
+  }
+  /** 重试之前失败的写入 */
+  retry() {
+    if (this.lastError) for (const id of [...this.dirty]) this.write(id);
+  }
+  write(id) {
+    this.dirty.add(id);
+    this.enqueue(async () => {
+      const t = this.tasks.get(id);
+      if (!t) return void this.dirty.delete(id);
+      if (t.archivedAt) {
+        await this.putInChunk(t);
+        await this.kv.delete("task:" + id);
+      } else {
+        await this.kv.set("task:" + id, t);
+        await this.dropFromChunk(id);
+      }
+      this.dirty.delete(id);
+    });
+  }
+  async putInChunk(t) {
+    const own = [...this.chunks].find(([, ids]) => ids.includes(t.id))?.[0];
+    if (own) {
+      const list2 = this.listOf(own);
+      return void await this.kv.set(own, list2);
+    }
+    const extra = size(t);
+    for (const [key, ids] of this.chunks) {
+      const list2 = this.listOf(key);
+      if (size(list2) + extra > CHUNK) continue;
+      await this.kv.set(key, [...list2, t]);
+      ids.push(t.id);
+      return;
+    }
+    let n = 1;
+    while (this.chunks.has("arc:" + n)) n++;
+    await this.kv.set("arc:" + n, [t]);
+    this.chunks.set("arc:" + n, [t.id]);
+  }
+  listOf(key) {
+    return (this.chunks.get(key) ?? []).map((id) => this.tasks.get(id)).filter((t) => !!t);
+  }
+  async dropFromChunk(id) {
+    for (const [key, ids] of this.chunks) {
+      if (!ids.includes(id)) continue;
+      const left = ids.filter((x) => x !== id);
+      if (left.length) {
+        await this.kv.set(key, left.map((x) => this.tasks.get(x)).filter(Boolean));
+        this.chunks.set(key, left);
+      } else {
+        await this.kv.delete(key);
+        this.chunks.delete(key);
+      }
+      return;
+    }
+  }
+  enqueue(fn) {
+    if (this.readOnly) return;
+    this.queue = this.queue.then(fn).then(
+      () => void (this.lastError = ""),
+      (e) => {
+        this.lastError = String(e?.message ?? e);
+        this.log("保存失败：" + this.lastError);
+      }
+    );
+  }
+};
+
 // src/service/service.ts
 var UserError = class extends Error {
   code;
@@ -1485,16 +1672,24 @@ var Service = class {
     if (draft) for (const id of this.imagesOf({ images: draft.images, accept: [...draft.accept ?? [], ...draft.line ? [draft.line] : []] })) used.add(id);
     await this.images.clean(used, only).catch((e) => this.log("清理图片失败：" + textOf(e)));
   }
-  /** 保存归档设置，支持兼容单传自动归档天数或按字段增量更新 */
+  /** 保存看板设置，支持兼容单传自动归档天数或按字段增量更新归档与新建任务默认配置 */
   saveSettings(input) {
     this.writable();
     const patch = typeof input === "number" ? { autoArchiveDays: input } : input ?? {};
     const days = patch.autoArchiveDays ?? this.store.settings.autoArchiveDays;
     if (![0, 3, 7, 30].includes(days)) throw new UserError("不支持的天数", "invalid_params");
     const archiveChatWithTask = typeof patch.archiveChatWithTask === "boolean" ? patch.archiveChatWithTask : this.store.settings.archiveChatWithTask;
-    this.store.settings = { autoArchiveDays: days, archiveChatWithTask };
+    const hasTaskDefaults = Object.hasOwn(patch, "taskDefaults");
+    const taskDefaults = hasTaskDefaults ? patch.taskDefaults === null ? void 0 : normalizeTaskDefaults(patch.taskDefaults) : this.store.settings.taskDefaults;
+    this.store.settings = {
+      autoArchiveDays: days,
+      archiveChatWithTask,
+      ...taskDefaults ? { taskDefaults } : {}
+    };
     this.store.saveMeta();
-    this.log(`更新归档设置：autoArchiveDays=${days}，archiveChatWithTask=${archiveChatWithTask}`);
+    this.log(
+      `更新看板设置：autoArchiveDays=${days}，archiveChatWithTask=${archiveChatWithTask}，taskDefaults=${JSON.stringify(taskDefaults ?? null)}`
+    );
     this.sweep();
     this.postMeta();
     return this.store.settings;
@@ -1560,7 +1755,8 @@ function makeApi(s2, feed2, saveUi = () => {
     },
     "settings.save": (p) => s2.saveSettings({
       ...typeof p.autoArchiveDays === "number" ? { autoArchiveDays: p.autoArchiveDays } : {},
-      ...typeof p.archiveChatWithTask === "boolean" ? { archiveChatWithTask: p.archiveChatWithTask } : {}
+      ...typeof p.archiveChatWithTask === "boolean" ? { archiveChatWithTask: p.archiveChatWithTask } : {},
+      ...Object.hasOwn(p, "taskDefaults") ? { taskDefaults: p.taskDefaults } : {}
     }),
     "task.save": (p) => s2.save(p),
     "task.patch": (p) => s2.patch(p.id, p),
@@ -1593,35 +1789,76 @@ function makeApi(s2, feed2, saveUi = () => {
 }
 var STATUS = { todo: "未开始", running: "进行中", pending: "待处理", done: "已完成" };
 var line = (t) => ({ code: code(t), title: t.title, project: t.projectName, status: STATUS[t.status], priority: t.priority, due: t.due, waiting_for: t.status === "pending" ? t.run?.ask?.slice(0, 300) : void 0 });
+var PRIORITIES2 = /* @__PURE__ */ new Set(["urgent", "high", "normal", "low"]);
+var ACCESS_SET2 = /* @__PURE__ */ new Set(["ask", "auto", "full"]);
+function modelFor(s2, defaults, requested) {
+  const { models, model: codexDefault } = s2.codex;
+  const findModel = (val) => {
+    const q = val?.trim();
+    if (!q) return void 0;
+    return models.find((m) => m.id === q || m.name.toLowerCase() === q.toLowerCase());
+  };
+  const has = (id) => models.some((m) => m.id === id);
+  const reqModel = findModel(requested.model);
+  const defModel = defaults?.model && has(defaults.model) ? defaults.model : void 0;
+  let model;
+  if (reqModel) model = reqModel.id;
+  else if (defModel) model = defModel;
+  else if (!models.length || !codexDefault || has(codexDefault)) model = void 0;
+  else model = models[0].id;
+  const targetObj = findModel(model ?? codexDefault);
+  const validEffort = (val) => {
+    const q = val?.trim();
+    if (!q) return void 0;
+    if (!targetObj?.efforts.length || targetObj.efforts.includes(q)) return q;
+    return void 0;
+  };
+  const effort = validEffort(requested.effort) ?? (reqModel && reqModel.id !== defModel ? void 0 : validEffort(defaults?.effort));
+  return { model, effort };
+}
+function accessFor(defaults, requested) {
+  const pick = (val) => val && ACCESS_SET2.has(val) ? val : void 0;
+  return pick(requested?.trim()) ?? pick(defaults?.access) ?? "ask";
+}
 async function create(s2, p) {
   await s2.refresh();
   const rawWant = String(p.project ?? "").trim();
   const want = rawWant === "当前会话项目" || rawWant.toLowerCase() === "current" ? "" : rawWant;
   const flat = (x) => x.replace(/[\\/]+/g, "/").replace(/\/$/, "").toLowerCase();
-  const last = (await s2.snapshot()).prefer;
+  const snap = await s2.snapshot();
+  const last = snap.prefer;
+  const defaults = snap.settings.taskDefaults;
   const byPath = s2.workspaces.filter((w2) => want && (flat(want) + "/").startsWith(flat(w2.path) + "/")).sort((a, b) => b.path.length - a.path.length)[0];
   const named = want && !byPath ? findProjects(s2.projects, want) : [];
   const exact = named.filter((x) => x.name.toLowerCase() === want.toLowerCase());
   const pick = exact.length === 1 ? exact[0] : named.length === 1 ? named[0] : void 0;
   const w = byPath ?? (pick && s2.workspaces.find((x) => x.projectId === pick.id)) ?? (want ? void 0 : s2.workspaces.find((x) => x.id === last.workspaceId) ?? s2.workspaces[0]);
   if (!w) throw new UserError(`请指定项目。可选：${(named.length ? named : s2.projects).slice(0, 30).map((x) => x.name).join("、") || "还没有项目，请先在 Codex 里添加"}`, "invalid_params");
+  const rawPriority = typeof p.priority === "string" ? p.priority : void 0;
+  const priority = rawPriority && PRIORITIES2.has(rawPriority) ? rawPriority : defaults?.priority ?? "normal";
+  const chosenModel = modelFor(s2, defaults, {
+    model: typeof p.model === "string" ? p.model : void 0,
+    effort: typeof p.effort === "string" ? p.effort : void 0
+  });
+  const access2 = accessFor(defaults, typeof p.access === "string" ? p.access : void 0);
   const r = await s2.save({
     title: p.title,
     desc: p.description ?? "",
     accept: (Array.isArray(p.acceptance) ? p.acceptance : []).map((text) => ({ text: String(text), done: false })),
     projectId: w.projectId,
     workspaceId: w.id,
-    model: last.model,
-    effort: last.effort,
-    access: "ask",
-    priority: p.priority ?? "normal",
+    ...chosenModel,
+    access: access2,
+    priority,
     worktree: !!p.worktree,
     start: p.start,
     due: p.due,
     run: !!p.run
   });
   const created = s2.store.tasks.get(r.task.id);
-  console.info(`codex-tasks tool.create 已建单：${code(created)} ${created.title}（${created.projectName}，run=${!!p.run}）`);
+  console.info(
+    `codex-tasks tool.create 已建单：${code(created)} ${created.title}（${created.projectName}，model=${created.model ?? "default"}，effort=${created.effort ?? "default"}，access=${created.access}，priority=${created.priority}，run=${!!p.run}）`
+  );
   return { ...line(created), error: r.error };
 }
 function list(s2, p) {
@@ -1760,172 +1997,6 @@ var connect = async (cwd) => {
     throw e;
   }
   return link;
-};
-
-// src/service/store.ts
-var VERSION = 1;
-var CHUNK = 150 * 1024;
-var LAZY = 2e3;
-var size = (v) => Buffer.byteLength(JSON.stringify(v));
-var Store = class {
-  tasks = /* @__PURE__ */ new Map();
-  settings = { autoArchiveDays: 7, archiveChatWithTask: true };
-  readOnly = false;
-  /** 最近一次写入失败的原因 */
-  lastError = "";
-  nextNo = 1;
-  chunks = /* @__PURE__ */ new Map();
-  queue = Promise.resolve();
-  timers = /* @__PURE__ */ new Map();
-  /** 写入失败、等待重试的任务 */
-  dirty = /* @__PURE__ */ new Set();
-  kv;
-  log;
-  constructor(kv2, log2 = () => {
-  }) {
-    this.kv = kv2;
-    this.log = log2;
-  }
-  async load() {
-    const meta = await this.kv.get("meta") ?? {};
-    if ((meta.version ?? VERSION) > VERSION) this.readOnly = true;
-    if (meta.settings) {
-      this.settings = {
-        autoArchiveDays: typeof meta.settings.autoArchiveDays === "number" ? meta.settings.autoArchiveDays : this.settings.autoArchiveDays,
-        archiveChatWithTask: typeof meta.settings.archiveChatWithTask === "boolean" ? meta.settings.archiveChatWithTask : true
-      };
-    }
-    const keys = await this.kv.keys();
-    const stale = [];
-    for (const key of keys.filter((k) => k.startsWith("arc:"))) {
-      const list2 = await this.kv.get(key) ?? [];
-      this.chunks.set(key, list2.map((t) => t.id));
-      for (const t of list2) this.tasks.set(t.id, t);
-    }
-    for (const key of keys.filter((k) => k.startsWith("task:"))) {
-      const t = await this.kv.get(key);
-      if (!t?.id) continue;
-      const old = this.tasks.get(t.id);
-      if (old && old.updatedAt > t.updatedAt) {
-        stale.push(async () => void await this.kv.delete(key));
-        continue;
-      }
-      if (old) stale.push(() => this.dropFromChunk(t.id));
-      this.tasks.set(t.id, t);
-    }
-    this.nextNo = Math.max(meta.nextNo ?? 1, 1 + Math.max(0, ...[...this.tasks.values()].map((t) => t.no)));
-    if (!this.readOnly) for (const fn of stale) this.enqueue(fn);
-  }
-  takeNo() {
-    const n = this.nextNo++;
-    this.saveMeta();
-    return n;
-  }
-  saveMeta() {
-    this.enqueue(() => this.kv.set("meta", { version: VERSION, nextNo: this.nextNo, settings: this.settings }));
-  }
-  /** lazy 用于动态等高频变化，合并后写入 */
-  put(t, lazy = false) {
-    this.tasks.set(t.id, t);
-    if (lazy) {
-      if (!this.timers.has(t.id)) {
-        const timer = setTimeout(() => {
-          this.timers.delete(t.id);
-          this.write(t.id);
-        }, LAZY);
-        timer.unref?.();
-        this.timers.set(t.id, timer);
-      }
-      return;
-    }
-    this.cancel(t.id);
-    this.write(t.id);
-  }
-  remove(id) {
-    this.cancel(id);
-    this.tasks.delete(id);
-    this.enqueue(async () => {
-      await this.dropFromChunk(id);
-      await this.kv.delete("task:" + id);
-    });
-  }
-  /** 等全部写入完成。仍在合并等待中的先写出 */
-  async flush() {
-    for (const id of [...this.timers.keys()]) {
-      this.cancel(id);
-      this.write(id);
-    }
-    await this.queue;
-  }
-  cancel(id) {
-    clearTimeout(this.timers.get(id));
-    this.timers.delete(id);
-  }
-  /** 重试之前失败的写入 */
-  retry() {
-    if (this.lastError) for (const id of [...this.dirty]) this.write(id);
-  }
-  write(id) {
-    this.dirty.add(id);
-    this.enqueue(async () => {
-      const t = this.tasks.get(id);
-      if (!t) return void this.dirty.delete(id);
-      if (t.archivedAt) {
-        await this.putInChunk(t);
-        await this.kv.delete("task:" + id);
-      } else {
-        await this.kv.set("task:" + id, t);
-        await this.dropFromChunk(id);
-      }
-      this.dirty.delete(id);
-    });
-  }
-  async putInChunk(t) {
-    const own = [...this.chunks].find(([, ids]) => ids.includes(t.id))?.[0];
-    if (own) {
-      const list2 = this.listOf(own);
-      return void await this.kv.set(own, list2);
-    }
-    const extra = size(t);
-    for (const [key, ids] of this.chunks) {
-      const list2 = this.listOf(key);
-      if (size(list2) + extra > CHUNK) continue;
-      await this.kv.set(key, [...list2, t]);
-      ids.push(t.id);
-      return;
-    }
-    let n = 1;
-    while (this.chunks.has("arc:" + n)) n++;
-    await this.kv.set("arc:" + n, [t]);
-    this.chunks.set("arc:" + n, [t.id]);
-  }
-  listOf(key) {
-    return (this.chunks.get(key) ?? []).map((id) => this.tasks.get(id)).filter((t) => !!t);
-  }
-  async dropFromChunk(id) {
-    for (const [key, ids] of this.chunks) {
-      if (!ids.includes(id)) continue;
-      const left = ids.filter((x) => x !== id);
-      if (left.length) {
-        await this.kv.set(key, left.map((x) => this.tasks.get(x)).filter(Boolean));
-        this.chunks.set(key, left);
-      } else {
-        await this.kv.delete(key);
-        this.chunks.delete(key);
-      }
-      return;
-    }
-  }
-  enqueue(fn) {
-    if (this.readOnly) return;
-    this.queue = this.queue.then(fn).then(
-      () => void (this.lastError = ""),
-      (e) => {
-        this.lastError = String(e?.message ?? e);
-        this.log("保存失败：" + this.lastError);
-      }
-    );
-  }
 };
 
 // src/service/wire.ts

@@ -106,12 +106,13 @@ const demoDelete = (ids: string[], single: boolean): DeleteResult => {
   }
   return { deletedIds, skipped, deletedSessions: exclusiveThreads.size, retainedSessions: retainedThreads.size, sessionFailures: [] }
 }
+let demoSettings = { autoArchiveDays: 7, archiveChatWithTask: true } as Record<string, unknown>
 const calls: Record<string, (v: any) => unknown> = {
   snapshot: () => {
     if (scene === '41') throw { code: 'unavailable' }
     const empty = scene === '40'
     return {
-      seq: 0, tasks: tasks.map(view), projects: empty ? [] : projects, workspaces: empty ? [] : workspaces, codex: state.codex, settings: { autoArchiveDays: 7, archiveChatWithTask: true },
+      seq: 0, tasks: tasks.map(view), projects: empty ? [] : projects, workspaces: empty ? [] : workspaces, codex: state.codex, settings: demoSettings,
       prefer: { workspaceId: 'D:\\work\\shop-web' }, ui: null
     }
   },
@@ -166,7 +167,7 @@ const calls: Record<string, (v: any) => unknown> = {
     tasks[tasks.findIndex((o) => o.id === t.id)] = t
     return { task: push(t) }
   },
-  'settings.save': (v) => ({ autoArchiveDays: 7, archiveChatWithTask: true, ...v }),
+  'settings.save': (v) => (demoSettings = { ...demoSettings, ...v }),
   'image.put': (v) => {
     const parts = (uploads[v.key] ??= [])
     parts.push(v.data)
