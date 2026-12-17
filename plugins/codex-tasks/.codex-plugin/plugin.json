@@ -14,7 +14,6 @@
     "capabilities": ["Interactive", "Read", "Write"],
     "brandColor": "#0D0D0D",
     "defaultPrompt": ["打开任务看板", "把刚才讨论的内容整理成一项任务", "看看有哪些任务等我处理"],
-    "composerIcon": "./assets/sidebar.svg",
     "logo": "./assets/sidebar.svg",
     "logoDark": "./assets/sidebar-dark.svg"
   }
