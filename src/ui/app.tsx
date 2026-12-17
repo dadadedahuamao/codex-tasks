@@ -19,7 +19,7 @@ import { type BatchState, Board, EMPTY, type Filter, List, matches, Timeline } f
 export type ModalState =
   | { type: 'new'; init?: Partial<Draft>; schedule?: boolean }
   | { type: 'edit'; id: string; init?: Partial<Draft> }
-  | { type: 'reject'; id: string; text?: string }
+  | { type: 'reject' | 'steer'; id: string; text?: string }
   | { type: 'run' | 'delete' | ConfirmType; id: string }
   | { type: 'deleteMany'; ids: string[] }
   | { type: 'policy' | 'about' | 'feedback' | 'prompt' | 'defaults' }
@@ -279,7 +279,7 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
       let m = u.modal
       // 只还原含有输入内容的弹窗
       if (m?.type === 'new' || m?.type === 'edit') m = { ...m, init: (draft.current as Draft) ?? m.init }
-      else if (m?.type === 'reject') m = { ...m, text: (draft.current as string) ?? m.text }
+      else if (m?.type === 'reject' || m?.type === 'steer') m = { ...m, text: (draft.current as string) ?? m.text }
       else m = null
       void api.request('ui.save', { ...u, modal: m }).catch(() => {})
     }, 300)
@@ -840,7 +840,7 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
       {t && modal?.type === 'run' && <RunModal t={t} all={live} x={x} />}
       {t && confirmType && <Confirm type={confirmType} t={t} x={x} />}
       {deleteTargets.length > 0 && <DeleteConfirm targets={deleteTargets} all={tasks} x={x} />}
-      {t && modal?.type === 'reject' && <Reject t={t} text={modal.text} x={x} />}
+      {t && (modal?.type === 'reject' || modal?.type === 'steer') && <Reject mode={modal.type} t={t} text={modal.text} x={x} />}
       <Help openLink={api.openLink} x={x} modal={modal} pop={pop} say={say} update={update} onCheckUpdate={checkUpdateNow} onInstallUpdate={installUpdateNow} runningCount={nRun} />
       {modal?.type === 'prompt' && <PromptModal onClose={x.closeModal} busy={busy} onStart={startPrompt} />}
       {modal?.type === 'defaults' && <DefaultsModal x={x} />}
