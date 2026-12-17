@@ -1,4 +1,5 @@
 // 界面和 Codex 可以调用的全部方法，以及推送给界面的变化
+import type { PromptInput } from '../shared/prompt.ts'
 import type { Access, Change, Changes, Priority, Status, Task, TaskDefaults, TaskInput } from '../shared/types.ts'
 import { code, findProjects } from '../shared/util.ts'
 import type { ImagePart } from './images.ts'
@@ -61,6 +62,12 @@ export function makeApi(s: Service, feed: Feed, saveUi: (ui: unknown) => void = 
         ...(typeof p.archiveChatWithTask === 'boolean' ? { archiveChatWithTask: p.archiveChatWithTask } : {}),
         ...(Object.hasOwn(p, 'taskDefaults') ? { taskDefaults: p.taskDefaults } : {})
       }),
+    // 使用与会话工具相同的模型与权限解析，刷新后再校验所选工作区
+    'prompt.start': async (p) => {
+      await s.refresh()
+      const defaults = s.store.settings.taskDefaults
+      return s.startPrompt(p as PromptInput, { ...modelFor(s, defaults, {}), access: accessFor(defaults) })
+    },
     'task.save': (p) => s.save(p as TaskInput),
     'task.patch': (p) => s.patch(p.id, p),
     'task.run': (p) => s.run(p.id, p.mode === 'new' ? 'new' : 'here'),

@@ -1,4 +1,6 @@
 // 任务看板的核心逻辑：任务的保存、执行、答复和状态变化
+import { randomUUID } from 'node:crypto'
+import { buildPromptText, type PromptInput } from '../shared/prompt.ts'
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { Access, Check, Codex, Decision, DeleteResult, DeleteSessionFailure, DeleteSkipped, FeedItem, Meta, Model, Project, Reason, Run, Settings, Snapshot, Task, TaskDefaults, TaskDetail, TaskInput, TaskView, Workspace } from '../shared/types.ts'
@@ -15,7 +17,7 @@ export interface Deps {
   store: Store
   connect: Connect
   /** 推送变化给界面 */
-  post: (event: 'task' | 'removed' | 'meta' | 'notice', payload: unknown) => void
+  post: (event: 'promptRequests' | 'task' | 'removed' | 'meta' | 'notice', payload: unknown) => void
   /** 数据目录，图片和新建的工作树放在里面 */
   dir: string
   log?: (m: string) => void
@@ -36,6 +38,8 @@ export class UserError extends Error {
 type Waiting = Asked & { rpc: number | string }
 /** 正在由看板执行的一轮 */
 interface Live {
+  /** 只在独立建单会话期间持有，不写入任务库 */
+  prompt?: Task
   link: Link
   run: Run
   turn: string
@@ -256,6 +260,7 @@ export class Service {
     return {
       ...this.meta(),
       tasks: tasks.map((t) => this.view(t)),
+      promptRequests: this.promptRequests(),
       prefer: last ? { workspaceId: last.workspaceId, model: last.model, effort: last.effort, access: last.access, worktree: last.worktree } : {},
       ui: this.ui,
       readOnly: this.store.readOnly
@@ -449,6 +454,71 @@ export class Service {
   private input(text: string, pics: string[] = []) {
     return [{ type: 'text', text, text_elements: [] }, ...pics.map((id) => ({ type: 'localImage', path: this.images.file(id) }))]
   }
+  /** 仅向界面展示独立建单会话的待答复请求，不写入任务库 */
+  private promptRequests() {
+    return [...this.lives.values()].flatMap((live) => live.prompt && live.asked ? [this.view(live.prompt)] : [])
+  }
+
+  /** 新建项目会话，使用看板选定的模型与执行权限 */
+  private async newSession(t: Task, link: Link, cwd: string): Promise<string> {
+    const { thread } = await link.call('thread/start', { cwd, model: t.model ?? null, projectId: t.projectId, serviceName: 'codex-tasks', ...POLICY[t.access] })
+    if (!thread?.id) throw new UserError('创建会话失败，未收到会话编号')
+    return thread.id
+  }
+
+  /** 在已登记的工作区启动独立会话，复用任务执行的连接生命周期和人工授权通道 */
+  async startPrompt(v: PromptInput, defaults: { model?: string; effort?: string; access: Access }) {
+    this.writable()
+    if (!Array.isArray(v.images) || !v.images.every(Images.valid)) throw new UserError('图片编号无效，请重新添加图片')
+    if (typeof v.request !== 'string' || (!v.request.trim() && !v.images.length)) throw new UserError('请填写需求或添加图片')
+    if (v.status !== '执行中' && v.status !== '待执行') throw new UserError('请选择建单状态')
+    const w = this.workspaces.find((item) => item.id === v.workspaceId && item.projectId === v.projectId)
+    if (!w) throw new UserError('项目或工作区已不可用，请重新选择项目')
+    const agent = this.codex
+    if (!agent.ready && agent.problem) throw new UserError(agent.problem)
+    for (const image of v.images) {
+      const file = await stat(this.images.file(image)).catch(() => null)
+      if (!file?.isFile() || !file.size) throw new UserError('图片已失效，请重新添加')
+    }
+    const cwd = w.path
+    const now = this.now()
+    const projectName = this.projects.find((p) => p.id === w.projectId)?.name ?? w.name
+    const text = buildPromptText({ projectName, projectPath: cwd, status: v.status, request: v.request, imageCount: v.images.length })
+    // 临时对象只供本轮消息和请求处理使用，不占用任务编号、不保存、不参与看板统计
+    const t: Task = {
+      id: 'prompt:' + randomUUID(), no: 0, title: '提示词建单', desc: '', accept: [],
+      projectId: w.projectId, projectName, workspaceId: w.id, branch: w.branch, path: cwd,
+      ...defaults, priority: 'normal', worktree: false, status: 'todo', createdAt: now, updatedAt: now
+    }
+    const run: Run = { path: cwd, branch: w.branch, startedAt: now, now: '正在启动 Codex', calls: [], feed: [], files: [], messages: [] }
+    this.log(`正在启动建单会话：${projectName}，${v.status}，图片 ${v.images.length} 张`)
+    return this.exclusive(t.id, async () => {
+      let link: Link | undefined
+      try {
+        link = await this.d.connect(cwd)
+        run.thread = await this.newSession(t, link, cwd)
+        await this.begin(t, run, link, this.input(text, v.images), true)
+      } catch (error) {
+        await link?.close()
+        this.log(`建单会话启动失败：${(error as Error)?.name}`)
+        if (error instanceof UserError) throw error
+        throw new UserError('Codex 建单会话启动失败，请先检查项目会话，避免重复建单')
+      }
+      this.log(`已启动建单会话：${run.thread}`)
+      // 已发送的消息不能因为跳转失败而再次提交
+      let opened = false
+      if (this.d.launch) {
+        try {
+          await this.d.launch(`codex://threads/${run.thread}`)
+          opened = true
+        } catch {
+          this.log(`建单会话已启动，但未能自动打开：${run.thread}`)
+        }
+      }
+      return { thread: run.thread, opened }
+    })
+  }
+
   run(id: string, mode: 'here' | 'new') {
     return this.exclusive(id, async () => {
       const t = this.need(id)
@@ -474,9 +544,8 @@ export class Service {
         run.base = await this.git.head(cwd)
         if (!tree) run.baseline = this.git.baselineOf((await this.git.changes(cwd, run.base)) ?? [])
         link = await this.d.connect(cwd)
-        const { thread } = await link.call('thread/start', { cwd, model: t.model ?? null, projectId: w.projectId, serviceName: 'codex-tasks', ...POLICY[t.access] })
-        run.thread = thread.id
-        await link.call('thread/name/set', { threadId: thread.id, name: cut(`${code(t)} ${t.title}`, 80) }).catch((e) => this.log('会话命名失败：' + textOf(e)))
+        run.thread = await this.newSession(t, link, cwd)
+        await link.call('thread/name/set', { threadId: run.thread, name: cut(`${code(t)} ${t.title}`, 80) }).catch((e) => this.log('会话命名失败：' + textOf(e)))
         pushFeed(run, { at: run.startedAt, kind: 'start', text: '启动 Codex', detail: run.branch || run.path })
         const { text, pics } = this.brief(t)
         await this.begin(t, run, link, this.input(text, pics))
@@ -489,9 +558,9 @@ export class Service {
       return this.view(this.touch(t))
     })
   }
-  /** 开始新的一轮，并把任务标记为进行中。没有开始成功时恢复原样 */
-  private async begin(t: Task, run: Run, link: Link, input: unknown) {
-    const live: Live = { link, run, turn: '', items: [], queue: [], extra: [], over: false }
+  /** 启动任务或独立建单会话的一轮，保留授权通道，发送失败时恢复原状态 */
+  private async begin(t: Task, run: Run, link: Link, input: unknown, isPrompt = false) {
+    const live: Live = { prompt: isPrompt ? t : undefined, link, run, turn: '', items: [], queue: [], extra: [], over: false }
     const before = { status: t.status, reason: t.reason, doneAt: t.doneAt, run: t.run }
     const { endedAt, ask, outside, queued } = run
     Object.assign(run, { endedAt: undefined, ask: undefined, request: undefined, outside: undefined, queued: undefined })
@@ -502,10 +571,12 @@ export class Service {
       // 请求还没有返回时，由下面的 catch 处理
       if (live.over || !live.turn) return
       this.end(t, live)
+      if (live.prompt) this.d.post('notice', '建单会话连接中断，请检查会话 ' + live.run.thread)
       this.pend(t, 'lost', `${why}\n会话仍然保留，可以继续。`, { kind: 'fail', text: 'Codex 意外退出' })
     })
     try {
       const { turn } = await link.call('turn/start', { threadId: run.thread, input, model: t.model ?? null, effort: t.effort ?? null })
+      if (!turn?.id) throw new UserError('未收到首条消息回执，请先检查会话再重试')
       live.turn = run.turn = turn.id
       if (run.now.startsWith('正在')) run.now = '正在思考'
     } catch (e) {
@@ -516,11 +587,13 @@ export class Service {
       throw e
     }
   }
+  /** 结束本轮并移除建单会话中尚未答复的请求 */
   private end(t: Task, live: Live) {
     live.over = true
     live.run.request = undefined
     if (live.extra.length) live.run.unsent = live.extra
     if (this.lives.get(t.id) === live) this.lives.delete(t.id)
+    if (live.prompt) this.d.post('promptRequests', this.promptRequests())
     void live.link.close()
   }
 
@@ -602,14 +675,16 @@ export class Service {
     if (live.asked) live.queue.push(item)
     else this.show(t, live, item)
   }
+  /** 展示授权或提问，独立建单会话通过专用事件通知看板 */
   private show(t: Task, live: Live, item: Waiting) {
     live.asked = item
     live.run.request = item.request
     const q = item.request.kind === 'question'
     this.pend(t, q ? 'question' : 'permission', askText(item.request), { kind: 'ask', text: q ? '提出问题' : '请求授权', detail: this.what(item) })
+    if (live.prompt) this.d.post('promptRequests', this.promptRequests())
   }
   private what = (a: Asked) => (a.request.what ? cut(a.request.what.split('\n')[0]!, 160) : undefined)
-  /** 当前请求已经处理，显示下一个或继续执行 */
+  /** 处理当前请求后切到下一项或清空对应的会话请求 */
   private next(t: Task, live: Live) {
     live.asked = undefined
     live.run.request = undefined
@@ -618,11 +693,13 @@ export class Service {
     Object.assign(live.run, { ask: undefined, endedAt: undefined, now: '正在思考' })
     Object.assign(t, { status: 'running', reason: undefined })
     this.touch(t)
+    if (live.prompt) this.d.post('promptRequests', this.promptRequests())
   }
+  /** 校验答复与当前待处理请求一致，建单会话只从运行中的连接取回 */
   private pending(id: string, request: string) {
     this.writable()
-    const t = this.need(id)
     const live = this.lives.get(id)
+    const t = live?.prompt ?? this.need(id)
     if (!live?.asked || live.asked.request.id !== request) throw new UserError('这项请求已经处理过了', 'conflict')
     return { t, live, a: live.asked }
   }

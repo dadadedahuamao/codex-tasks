@@ -1,0 +1,76 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { Feed, makeApi } from '../src/service/api.ts'
+import { setup, until } from './helpers.ts'
+
+test('独立建单会话在选定项目按默认配置发送文字和多图，授权后结束且不产生额外任务', async () => {
+  const { s, store, world, input, sent, links, posts } = await setup()
+  const api = makeApi(s, new Feed())
+  const { projectId, workspaceId } = input()
+  const images = []
+  for (const data of ['YWJj', 'ZGVm']) {
+    images.push(await s.images.put({ key: data, i: 0, n: 1, type: 'image/png', data: 'data:image/webp;base64,AAAA\n' + data }))
+  }
+  s.saveSettings({ taskDefaults: { model: 'm-deep', effort: 'high', access: 'auto' } })
+  const res = await api('prompt.start', { projectId, workspaceId, images, status: '待执行', request: '需要授权\n核对两张图' }) as { thread: string }
+  assert.ok(res.thread)
+  assert.equal(store.tasks.size, 0)
+  assert.equal(sent('turn/start').length, 1)
+  const first = sent('turn/start')[0]
+  const parts = first.input
+  assert.match(parts[0].text, /create_task/)
+  assert.match(parts[0].text, /待执行.*run=false.*2 张图片/)
+  assert.match(parts[0].text, /需要授权\n核对两张图/)
+  assert.ok(parts[0].text.includes(world.root.replaceAll('\\', '/')))
+  const start = sent('thread/start')[0]
+  assert.deepEqual([start.cwd, start.projectId, start.model, start.approvalsReviewer, first.effort], [world.root, projectId, 'm-deep', 'auto_review', 'high'])
+  assert.deepEqual(parts.slice(1), images.map((id) => ({ type: 'localImage', path: s.images.file(id!) })))
+  assert.deepEqual(links, ['codex://threads/' + res.thread])
+  await until(() => posts.some(([k, v]) => k === 'promptRequests' && v.length))
+  const { promptRequests } = await api('snapshot', {}) as any
+  assert.equal(promptRequests.length, 1)
+  const pending = promptRequests[0]
+  await api('task.decide', { id: pending.id, request: pending.run.request.id, decision: 'allow' })
+  await until(() => !s.running && links.length)
+  assert.deepEqual((await api('snapshot', {}) as any).promptRequests, [])
+  assert.equal(store.tasks.size, 0)
+  assert.ok(!posts.some(([k]) => k === 'task'))
+
+  await s.dispose()
+})
+
+test('仅上传图片时自动补充建单指令并接收新会话编号', async () => {
+  const { s, store, input, sent, links } = await setup()
+  const { projectId, workspaceId } = input()
+  const image = await s.images.put({ key: 'only', i: 0, n: 1, type: 'image/png', data: 'data:image/webp;base64,AAAA\nYWJj' })
+  const api = makeApi(s, new Feed())
+  const result = await api('prompt.start', { projectId, workspaceId, request: ' ', status: '执行中', images: [image] }) as { thread: string }
+  assert.ok(result.thread)
+  const parts = sent('turn/start')[0].input
+  assert.equal(parts.length, 2)
+  assert.match(parts[0].text, /run=true.*1 张图片[\s\S]*请根据图片内容建单/)
+  await until(() => !s.running && links.length)
+  assert.equal(store.tasks.size, 0)
+  await s.dispose()
+})
+
+test('空需求、项目错配或失效图片不启动会话，发送失败不重发', async () => {
+  const { s, input, store, sent, links, world } = await setup()
+  const api = makeApi(s, new Feed())
+  const { projectId, workspaceId } = input()
+  const v = { projectId, workspaceId, request: '分析接口', status: '执行中', images: [] }
+  const before = sent('thread/start').length
+  await assert.rejects(api('prompt.start', { ...v, request: ' ' }), /需求/)
+  await assert.rejects(api('prompt.start', { ...v, projectId: 'missing' }), /工作区/)
+  await assert.rejects(api('prompt.start', { ...v, images: ['../bad.png'] }), /图片/)
+  await assert.rejects(api('prompt.start', { ...v, images: ['missing-1.png'] }), /图片/)
+  assert.equal(sent('thread/start').length, before)
+  world.fail = { 'turn/start': 'boom' }
+  await assert.rejects(api('prompt.start', v), /失败/)
+  assert.equal(sent('turn/start').length, 1)
+  assert.match(sent('turn/start')[0].input[0].text, /run=true/)
+  assert.deepEqual(links, [])
+  assert.equal(store.tasks.size, 0)
+  assert.equal(s.running, 0)
+  await s.dispose()
+})
