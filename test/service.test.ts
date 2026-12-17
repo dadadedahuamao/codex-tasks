@@ -36,7 +36,7 @@ test('执行到完成：说明、权限、动态、对话和文件变更', async
   const turn = sent('turn/start')[0]
   assert.equal(turn.effort, 'high')
   assert.match(turn.input[0].text, /修复分页[\s\S]*第二页重复[\s\S]*1\. 不重复[\s\S]*「任务已完成」/)
-  assert.equal(sent('thread/name/set')[0].name, 'T-001 修复分页')
+  assert.equal(sent('thread/name/set')[0].name, 'CDX-001 修复分页')
   assert.deepEqual(t.run!.feed.map((f) => f.text), ['本轮执行结束', '修改文件', '读取文件', '启动 Codex'])
   assert.equal(t.run!.feed[1]!.detail, 'src/a.ts')
   assert.deepEqual(t.run!.messages!.map((m) => m.role), ['tool', 'tool', 'agent'])
@@ -205,7 +205,7 @@ test('启动失败时留在未开始，并收回刚建的工作树', async () =>
   const r = await s.save(input({ run: true, worktree: true }))
   assert.match(r.error!, /启动失败[\s\S]*boom/)
   assert.deepEqual([r.task.status, r.task.run], ['todo', undefined])
-  assert.ok(!existsSync(path.join(dir, 'worktrees', path.basename(world.root), 't-001')))
+  assert.ok(!existsSync(path.join(dir, 'worktrees', path.basename(world.root), 'cdx-001')))
   assert.equal(s.running, 0)
 })
 
@@ -213,7 +213,7 @@ test('在新工作树里执行，有改动时不删除', async () => {
   const { s, go, world } = await setup()
   const t = await go('x', { worktree: true })
   const dir = t.run!.worktree!
-  assert.equal(t.run!.branch, 'codex/t-001')
+  assert.equal(t.run!.branch, 'codex/cdx-001')
   assert.ok(existsSync(path.join(dir, 'src/a.ts')))
   await until(() => t.status === 'pending')
   writeFileSync(path.join(dir, 'new.ts'), '1\n')
@@ -223,7 +223,7 @@ test('在新工作树里执行，有改动时不删除', async () => {
   await s.tidy(t.id)
   assert.ok(!existsSync(dir))
   assert.equal(t.run!.worktree, undefined)
-  assert.match(git(world.root, 'branch'), /codex\/t-001/)
+  assert.match(git(world.root, 'branch'), /codex\/cdx-001/)
   await s.refresh()
   assert.equal(s.workspaces.length, 1)
 })

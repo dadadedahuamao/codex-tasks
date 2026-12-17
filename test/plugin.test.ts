@@ -60,7 +60,7 @@ test('插件入口、后台和执行', { skip: !existsSync(path.join(plugin, 'di
 
   const made = await a.tool('create_task', { title: '修复分页', description: '需要授权', project: '商城', acceptance: ['不重复'], run: true })
   assert.ok(!made.isError, JSON.stringify(made))
-  assert.deepEqual([made.structuredContent.code, made.structuredContent.status], ['T-001', '进行中'])
+  assert.deepEqual([made.structuredContent.code, made.structuredContent.status], ['CDX-001', '进行中'])
   const of = async () => (await read(b, 'snapshot')).value.tasks[0]
   let t: any
   await until(async () => (t = await of()).run?.request, 15e3)

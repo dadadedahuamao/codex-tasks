@@ -13,7 +13,7 @@ import path6 from "node:path";
 
 // src/shared/util.ts
 var DAY = 864e5;
-var code = (t) => "T-" + String(t.no).padStart(3, "0");
+var code = (t) => "CDX-" + String(t.no).padStart(3, "0");
 var plain = (s2) => s2.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1").replace(/^#+\s+/gm, "").replace(/\*\*|`/g, "");
 var findProjects = (list2, q) => {
   const k = q.trim().toLowerCase();
