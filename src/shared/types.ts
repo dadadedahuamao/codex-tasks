@@ -169,6 +169,8 @@ export interface TaskInput {
   start?: string | null
   due?: string | null
   run?: boolean
+  /** 绑定已有 Codex 会话编号，创建任务后直接追踪该会话而不发送新消息 */
+  threadId?: string
 }
 
 /** 批量删除时被跳过的任务信息 */

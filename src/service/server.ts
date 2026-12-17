@@ -49,7 +49,8 @@ const tools = async () => [
         start: { type: 'string', description: '开始日期，格式 2026-01-31' },
         due: { type: 'string', description: '截止日期，格式 2026-01-31' },
         worktree: { type: 'boolean', description: '是否在独立的 Git 工作树里执行' },
-        run: { type: 'boolean', description: '创建后立即交给 Codex 执行' }
+        run: { type: 'boolean', description: '创建后立即交给 Codex 执行' },
+        threadId: { type: 'string', description: '已有 Codex 会话编号（支持纯 ID 或 codex://threads/*）；传入后直接绑定追踪该会话，不发送新消息、不打断原会话执行' }
       }
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }

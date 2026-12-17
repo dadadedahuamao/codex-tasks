@@ -310,6 +310,60 @@ export class Service {
       .slice(0, 30)
       .map((a) => ({ ...a, text: a.text || '与图片一致' }))
   }
+  /** 从会话编号或 codex://threads/ 链接中提取纯 Codex 会话编号 */
+  static normalizeThreadId(raw: string): string {
+    const text = raw.trim()
+    if (!text) return ''
+    return text.replace(/^codex:\/\/threads\//i, '').trim()
+  }
+  /** 只读查询指定 Codex 会话详情，不发送消息也不打断原会话执行 */
+  async inspectThread(rawThreadId: string): Promise<{ threadId: string; thread: Any }> {
+    const threadId = Service.normalizeThreadId(rawThreadId)
+    if (!threadId) throw new UserError('请提供有效的 Codex 会话编号', 'invalid_params')
+    const res = await this.read('thread/read', { threadId, includeTurns: true }).catch((e) => {
+      throw new UserError('未找到指定的 Codex 会话：' + textOf(e), 'invalid_params')
+    })
+    const thread = res?.thread
+    if (!thread?.id) throw new UserError('未找到指定的 Codex 会话，请确认会话编号是否正确', 'invalid_params')
+    return { threadId: String(thread.id), thread }
+  }
+  /** 将新建任务直接绑定到已有 Codex 会话，仅同步状态与消息而不发送新指令 */
+  private async attachExistingThread(t: Task, w: Workspace, threadId: string, thread: Any): Promise<TaskView> {
+    const now = this.now()
+    const turns: Any[] = Array.isArray(thread.turns) ? thread.turns : []
+    const lastTurn = turns.at(-1)
+    const going = !!lastTurn && !lastTurn.completedAt && (lastTurn.status === 'inProgress' || lastTurn.status === 'interrupted')
+    const messages = toMessages(turns, w.path)
+    const lastMsg = messages.at(-1)
+    const run: Run = {
+      branch: w.branch,
+      path: w.path,
+      thread: threadId,
+      turn: lastTurn?.id,
+      outside: going ? true : undefined,
+      startedAt: now,
+      reported: true,
+      now: going ? (lastMsg && lastMsg.role !== 'user' ? (lastMsg.role === 'agent' ? headline(lastMsg.text) : lastMsg.text) : 'Codex 会话正在处理') : '已关联已有会话',
+      calls: [],
+      feed: [],
+      files: [],
+      messages
+    }
+    run.base = await this.git.head(w.path)
+    pushFeed(run, { at: now, kind: 'start', text: '关联已有 Codex 会话', detail: run.branch || run.path })
+    Object.assign(t, { status: 'running', reason: undefined, doneAt: undefined, run })
+    if (typeof thread.updatedAt === 'number') this.seen.set(threadId, thread.updatedAt)
+    this.active.set(threadId, now)
+    if (going) {
+      this.touch(t)
+    } else {
+      this.finish(t, lastTurn)
+    }
+    void this.collect(t)
+    this.log(`已将任务 ${code(t)} 绑定到已有 Codex 会话：${threadId}（状态：${t.status}${t.reason ? `/${t.reason}` : ''}）`)
+    return this.view(t)
+  }
+  /** 创建或更新任务；创建时传入 threadId 可直接绑定已有 Codex 会话而不启动新会话 */
   async save(v: TaskInput): Promise<{ task: TaskView; error?: string }> {
     this.writable()
     const title = String(v.title ?? '').trim().slice(0, 120)
@@ -331,10 +385,23 @@ export class Service {
     const extra = { ...common, ...place, worktree: !!v.worktree }
     if (old) return { task: this.view(this.touch(Object.assign(old, extra))) }
 
+    const rawThreadId = typeof v.threadId === 'string' ? v.threadId.trim() : ''
+    let attached: { threadId: string; thread: Any } | undefined
+    if (rawThreadId) {
+      attached = await this.inspectThread(rawThreadId)
+      const conflict = [...this.store.tasks.values()].find(
+        (x) => !x.archivedAt && (x.status === 'running' || x.status === 'pending') && x.run?.thread === attached!.threadId
+      )
+      if (conflict) throw new UserError(`该会话已关联到任务 ${code(conflict)}`, 'conflict')
+    }
+
     const now = this.now()
     const no = this.store.takeNo()
     const t = { id: `t${no}-${now.toString(36)}`, no, status: 'todo', createdAt: now, updatedAt: now, ...extra } as Task
     this.store.tasks.set(t.id, t)
+    if (attached) {
+      return { task: await this.attachExistingThread(t, w!, attached.threadId, attached.thread) }
+    }
     this.touch(t)
     if (!v.run) return { task: this.view(t) }
     try {

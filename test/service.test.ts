@@ -520,3 +520,38 @@ test('新建任务默认设置持久化并在会话建单 tool.create 中生效�
   assert.equal(t3.access, 'auto')
   assert.equal(t3.priority, 'high')
 })
+
+test('支持按已有 threadId 绑定建单，不发送新消息且防重复绑定', async () => {
+  const { s, world, store, sent } = await setup()
+  const { Feed, makeApi } = await import('../src/service/api.ts')
+  const api = makeApi(s, new Feed())
+  world.threads.set('thr-existing', {
+    id: 'thr-existing',
+    cwd: world.root,
+    updatedAt: Date.now(),
+    turns: [
+      {
+        id: 'turn-1',
+        status: 'inProgress',
+        items: [{ type: 'agentMessage', text: '正在执行已有会话' }]
+      }
+    ]
+  })
+  const created = (await api('tool.create', {
+    title: '绑定已有 Codex 会话',
+    threadId: 'codex://threads/thr-existing'
+  })) as { status: string; threadId: string }
+  assert.equal(created.status, '进行中')
+  assert.equal(created.threadId, 'thr-existing')
+  const task = [...store.tasks.values()].find((t) => t.title === '绑定已有 Codex 会话')!
+  assert.equal(task.run?.thread, 'thr-existing')
+  assert.equal(task.run?.outside, true)
+  assert.equal(task.run?.reported, true)
+  assert.deepEqual(sent('thread/start'), [], '绑定已有会话时不得启动新会话')
+  assert.deepEqual(sent('turn/start'), [], '绑定已有会话时不得发送新消息')
+
+  await assert.rejects(
+    () => api('tool.create', { title: '重复绑定', threadId: 'thr-existing' }),
+    /已关联到任务/
+  )
+})
