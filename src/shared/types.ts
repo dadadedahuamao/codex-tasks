@@ -226,4 +226,5 @@ export interface UpdateState {
   errorTitle?: string
   errorMessage?: string
   deferred?: boolean
+  dismissedVersion?: string
 }

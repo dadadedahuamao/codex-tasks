@@ -198,3 +198,51 @@ test('从旧版源码安装过渡到发行包更新：保留任务数据、不�
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('忽略指定版本会持久化 dismissedVersion 并在重启后恢复', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'codex-tasks-dismiss-'))
+  try {
+    const kv = fileKV(root)
+    const manifest = {
+      version: '1.6.0',
+      assetName: 'codex-tasks-v1.6.0.zip',
+      downloadUrl: 'https://github.com/dadadedahuamao/codex-tasks/releases/download/v1.6.0/codex-tasks-v1.6.0.zip',
+      sha256: 'a'.repeat(64),
+      size: 1234,
+      releaseUrl: 'https://github.com/dadadedahuamao/codex-tasks/releases/tag/v1.6.0',
+      notes: '- 新增右下角浮卡'
+    }
+    const updater = new Updater({
+      currentVersion: '1.5.0',
+      repo: 'dadadedahuamao/codex-tasks',
+      dataDir: root,
+      codexHomeDir: root,
+      kv,
+      runningCount: () => 0,
+      post: () => {},
+      log: () => {},
+      fetchImpl: async () => new Response(JSON.stringify(manifest), { status: 200 })
+    })
+
+    await updater.check({ force: true, silent: false })
+    const dismissed = await updater.dismiss('v1.6.0')
+    assert.equal(dismissed.dismissedVersion, '1.6.0')
+    assert.equal(dismissed.available, true)
+
+    const reloaded = new Updater({
+      currentVersion: '1.5.0',
+      repo: 'dadadedahuamao/codex-tasks',
+      dataDir: root,
+      codexHomeDir: root,
+      kv,
+      runningCount: () => 0,
+      post: () => {},
+      log: () => {}
+    })
+    const restored = await reloaded.init()
+    assert.equal(restored.phase, 'available')
+    assert.equal(restored.dismissedVersion, '1.6.0')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
