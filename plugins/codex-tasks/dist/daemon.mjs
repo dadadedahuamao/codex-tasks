@@ -1192,11 +1192,13 @@ var Service = class {
     r.messages = turn.status === "failed" && list2.at(-1)?.role === "error" ? list2.slice(0, -1) : list2;
     this.settle(t, turn, lastWords(turn.items));
   }
-  /** 返回会话链接。direct 为真时由系统打开 */
+  /** 返回会话链接，direct 为真时由系统打开 */
   async open(id, direct = false) {
-    const r = this.need(id).run;
+    const t = this.need(id);
+    const r = t.run;
     if (!r?.thread) throw new UserError("任务还没有会话");
     const url = `codex://threads/${r.thread}`;
+    this.log(`打开任务 ${code(t)} 会话（direct=${direct}，url=${url}）`);
     if (direct) await this.d.launch?.(url);
     return { url };
   }

@@ -7,7 +7,7 @@ import { type Anchor, Icon, rectOf, surfaceOpen } from './base.tsx'
 import { Archive, Drawer, type Tab, useDetail } from './drawer.tsx'
 import { type Api, db, env } from './env.ts'
 import { bindImages } from './images.tsx'
-import { ChatModal, Confirm, CONFIRM, type ConfirmType, type Draft, Policy, Reject, RunModal, TaskForm } from './forms.tsx'
+import { Confirm, CONFIRM, type ConfirmType, type Draft, Policy, Reject, RunModal, TaskForm } from './forms.tsx'
 import { FilterPop, PrioPop, ProjectPop, TaskMenu } from './menus.tsx'
 import { Board, EMPTY, type Filter, List, matches, Timeline } from './views.tsx'
 
@@ -15,7 +15,7 @@ export type ModalState =
   | { type: 'new'; init?: Partial<Draft>; schedule?: boolean }
   | { type: 'edit'; id: string; init?: Partial<Draft> }
   | { type: 'reject'; id: string; text?: string }
-  | { type: 'run' | 'chat' | ConfirmType; id: string }
+  | { type: 'run' | ConfirmType; id: string }
   | { type: 'policy' | 'about' | 'feedback' }
 export interface PopState {
   type: 'project' | 'filter' | 'menu' | 'priority' | 'more'
@@ -53,8 +53,6 @@ export interface Actions {
   confirm(t: TaskView): void
   resume(t: TaskView): void
   reply(t: TaskView, text: string, msg?: string): void
-  /** 在会话窗口里发送，返回是否成功 */
-  send(t: TaskView, text: string): Promise<boolean>
   /** 处理 Codex 的授权请求 */
   decide(t: TaskView, request: string, decision: Decision): void
   /** 回答 Codex 的提问 */
@@ -347,14 +345,6 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
         openModal(null)
         say(msg)
       }),
-    send: async (t, text) => {
-      let ok = false
-      await act(async () => {
-        put(await api.request('task.reply', { id: t.id, text }))
-        ok = true
-      })
-      return ok
-    },
     decide: (t, request, decision) => void act(async () => put(await api.request('task.decide', { id: t.id, request, decision }))),
     answer: (t, request, answers) => void act(async () => put(await api.request('task.answer', { id: t.id, request, answers }))),
     thread: (t) => {
@@ -444,7 +434,7 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
   const t = modal && 'id' in modal ? byId(modal.id) : undefined
   const pt = byId(pop?.id)
   const dt = byId(drawer)
-  const detail = useDetail(api, (modal?.type === 'chat' ? t : dt) ?? null)
+  const detail = useDetail(api, dt ?? null)
   const extra = f.status.length + f.priority.length + (f.updated ? 1 : 0)
   const pName = f.project.length ? (db.projects.find((p) => p.id === f.project[0])?.name ?? '项目已移除') : '全部项目'
   const nTodo = live.filter((t) => t.status === 'todo').length
@@ -611,7 +601,6 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
       {t && modal?.type === 'run' && <RunModal t={t} all={live} x={x} />}
       {t && confirmType && <Confirm type={confirmType} t={t} x={x} />}
       {t && modal?.type === 'reject' && <Reject t={t} text={modal.text} x={x} />}
-      {t && modal?.type === 'chat' && <ChatModal t={t} d={detail} x={x} />}
       <Help openLink={api.openLink} x={x} modal={modal} pop={pop} say={say} />
       {modal?.type === 'policy' && <Policy x={x} />}
       {pop?.type === 'project' && <ProjectPop f={f} setF={setF} p={pop} all={live} x={x} />}
