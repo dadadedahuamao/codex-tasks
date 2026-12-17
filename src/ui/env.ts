@@ -45,7 +45,7 @@ const PRIORITY_LABEL: Record<Priority, string> = { urgent: '紧急', high: '高'
 export const initialTaskDefaults = (): { model?: string; effort?: string; access: Access; priority: Priority } => ({
   model: undefined,
   effort: undefined,
-  access: 'ask',
+  access: 'full',
   priority: 'normal'
 })
 /** 解析当前生效的默认模型与推理强度：优先用户已保存的默认设置，默认模型不可用时选首个可用模型 */
@@ -58,7 +58,7 @@ export const defaultModel = (): { model?: string; effort?: string } => {
   return { model: resolvedModel, effort: validEffort }
 }
 /** 解析当前生效的默认执行权限 */
-export const defaultAccess = (): Access => db.settings.taskDefaults?.access ?? 'ask'
+export const defaultAccess = (): Access => db.settings.taskDefaults?.access ?? 'full'
 /** 解析当前生效的默认优先级 */
 export const defaultPriority = (): Priority => db.settings.taskDefaults?.priority ?? 'normal'
 /** 生成顶栏默认设置按钮悬停展示的当前配置摘要 */

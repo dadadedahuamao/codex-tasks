@@ -58,7 +58,7 @@ test('插件入口、后台和执行', { skip: !existsSync(path.join(plugin, 'di
   assert.equal(y.value.projects.length, 1)
   assert.match((await read(a, 'task.delete', { id: 'x' })).error.message, /不支持的读取/)
 
-  const made = await a.tool('create_task', { title: '修复分页', description: '需要授权', project: '商城', acceptance: ['不重复'], run: true })
+  const made = await a.tool('create_task', { title: '修复分页', description: '需要授权', project: '商城', acceptance: ['不重复'], access: 'ask', run: true })
   assert.ok(!made.isError, JSON.stringify(made))
   assert.deepEqual([made.structuredContent.code, made.structuredContent.status], ['CDX-001', '进行中'])
   const of = async () => (await read(b, 'snapshot')).value.tasks[0]

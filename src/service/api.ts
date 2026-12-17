@@ -136,10 +136,10 @@ function modelFor(s: Service, defaults: TaskDefaults | undefined, requested: { m
   return { model, effort }
 }
 
-/** 解析本次建单的执行权限，优先显式传参，否则使用默认设置 */
+/** 解析本次建单的执行权限，优先显式传参，否则使用默认设置，未配置时默认完全访问 */
 function accessFor(defaults: TaskDefaults | undefined, requested?: string): Access {
   const pick = (val?: string): Access | undefined => (val && ACCESS_SET.has(val as Access) ? (val as Access) : undefined)
-  return pick(requested?.trim()) ?? pick(defaults?.access) ?? 'ask'
+  return pick(requested?.trim()) ?? pick(defaults?.access) ?? 'full'
 }
 
 /** 供会话工具调用创建任务，支持路径、项目名、已有会话绑定及默认设置 */
