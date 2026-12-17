@@ -331,13 +331,13 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
     if (!t.id.startsWith('prompt:')) return put(t)
     setPromptRequests((list) => list.flatMap((item) => item.id !== t.id ? [item] : t.run?.request ? [t] : []))
   }
-  const change = (name: string, t: TaskView, text: string) =>
+  const change = (name: string, t: TaskView, text: string | ((next: TaskView) => string)) =>
     act(async () => {
       const r: { task: TaskView; undo?: string } = await api.request(name, { id: t.id })
       put(r.task)
       setPop(null)
       openModal(null)
-      say(text, r.undo)
+      say(typeof text === 'function' ? text(r.task) : text, r.undo)
     })
   const x: Actions = {
     busy,
@@ -409,8 +409,16 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
     },
     file: api.openFile && ((t, path) => void act(async () => api.openFile!(await api.request('file.locate', { id: t.id, path })))),
     sure: (type, t) => {
-      if (type === 'move') return void change('task.archive', t, '已移入归档')
-      if (type === 'restore') return void change('task.restore', t, '已恢复到看板')
+      if (type === 'move')
+        return void change('task.archive', t, (next) => {
+          if (next.run?.archiving?.to) return '已移入归档，会话正被占用，关闭重开 Codex 后自动隐藏'
+          if (db.settings.archiveChatWithTask !== false && next.run?.thread) return '已移入归档，左侧会话将在刷新或重开 Codex 后隐藏'
+          return '已移入归档'
+        })
+      if (type === 'restore')
+        return void change('task.restore', t, (next) =>
+          next.run?.archiving?.to === false ? '已恢复到看板，会话正被占用，关闭重开 Codex 后自动取消归档' : '已恢复到看板'
+        )
       void act(async () => {
         put(await api.request('task.' + type, { id: t.id }))
         openModal(null)

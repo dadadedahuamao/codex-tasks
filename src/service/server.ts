@@ -1,4 +1,6 @@
 // 插件入口：把看板页面和工具提供给 Codex，实际工作交给后台
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -10,7 +12,15 @@ const dist = path.dirname(fileURLToPath(import.meta.url))
 const home = homeOf(dist)
 if (home) process.env.CODEX_HOME ||= home
 const wire = new Wire(dataDir(), daemonScript(dist), APP_VERSION)
-const BOARD = `ui://codex-tasks/board-${APP_VERSION}`
+/** 计算看板页面内容短指纹，避免客户端按旧版本号强缓存过期 HTML */
+const boardHash = (() => {
+  try {
+    return createHash('sha256').update(readFileSync(path.join(dist, 'board.html'))).digest('hex').slice(0, 8)
+  } catch {
+    return 'live'
+  }
+})()
+const BOARD = `ui://codex-tasks/board-${APP_VERSION}-${boardHash}`
 const VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 /** 读取指定侧栏 SVG 并封装为带明暗主题标记的 MCP 图标项 */
 const svgIcon = async (file: string, theme: 'light' | 'dark') => ({

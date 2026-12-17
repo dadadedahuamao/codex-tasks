@@ -408,6 +408,40 @@ test('占用期间撤销归档以最后一次为准，重复处理视为完成�
   await until(() => sent('thread/archive').length > n && !task(v.id).run!.archiving)
 })
 
+test('会话被占用时归档实时返回待归档视图，恢复直接抵消未执行待办，释放后支持强制抢占与保活判定', async () => {
+  const { s, go, task, world, clock, sent } = await setup()
+  const t = await go('x')
+  await until(() => t.status === 'pending')
+  const thread = t.run!.thread!
+  s.accept(t.id)
+  world.owner.set(thread, {})
+
+  s.archive(t.id)
+  const archivedView = await s.waitArchiveSync(t.id)
+  assert.equal(archivedView.run?.archiving?.to, true, '界面视图应透出待归档状态')
+  assert.equal(s.hasPendingSync, true)
+  assert.equal(s.hasActiveSync(), true)
+
+  // 会话仍被占用且尚未归档成功时点恢复，应直接抵消待办而不发起 thread/unarchive
+  s.restore(t.id)
+  const restoredView = await s.waitArchiveSync(t.id)
+  assert.equal(restoredView.run?.archiving, undefined, '未执行的归档待办应直接抵消')
+  assert.equal(sent('thread/unarchive').length, 0, '未归档成功时不应调用 thread/unarchive')
+  assert.equal(s.hasPendingSync, false)
+
+  // 再次归档并在未过冷却期时通过 force 立即抢占释放窗口
+  s.archive(t.id)
+  await s.waitArchiveSync(t.id)
+  assert.equal(task(t.id).run?.archiving?.to, true)
+  clock.t += 3 * 36e5
+  assert.equal(s.hasActiveSync(), false, '超过保活上限后不再强制阻止空闲退出')
+  assert.equal(s.hasPendingSync, true)
+  world.owner.delete(thread)
+  s.retryThreadArchives(true)
+  await until(() => world.threads.get(thread).archived && !task(t.id).run?.archiving)
+  assert.equal(s.hasPendingSync, false)
+})
+
 test('批量删除同步清理独占会话且不影响归档或未删除任务', async () => {
   const { s, go, input, sent, world, store } = await setup()
   const t1 = await go('x')

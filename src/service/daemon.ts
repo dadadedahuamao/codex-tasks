@@ -1,6 +1,7 @@
 // 后台进程：保存任务、执行 Codex。独立于 Codex 运行，空闲且没有人使用时自动退出
 import { execFile } from 'node:child_process'
-import { timingSafeEqual } from 'node:crypto'
+import { createHash, timingSafeEqual } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { appendFile, mkdir, rm, stat } from 'node:fs/promises'
 import { createServer, type Socket } from 'node:net'
 import path from 'node:path'
@@ -14,6 +15,13 @@ import { Updater } from './updater.ts'
 import { lines } from './wire.ts'
 
 const IDLE = 3e4
+const buildId = (() => {
+  try {
+    return createHash('sha256').update(readFileSync(process.argv[1] ?? '')).digest('hex').slice(0, 8)
+  } catch {
+    return undefined
+  }
+})()
 const home = homeOf(process.argv[1] ?? '')
 if (home) process.env.CODEX_HOME ||= home
 const args = process.argv.slice(2)
@@ -54,15 +62,37 @@ const api = makeApi(s, feed, (ui) => {
   saving = setTimeout(() => void kv.set('ui', ui).catch((e) => log('保存界面状态失败：' + e.message)), 500)
 }, updater)
 const sockets = new Set<Socket>()
+const burstTimers = new Set<NodeJS.Timeout>()
 let polled = 0
 let idleAt = Date.now()
 let leaving = false
 const quit = async () => {
   if (leaving) return
   leaving = true
+  for (const t of burstTimers) clearTimeout(t)
+  burstTimers.clear()
   server.close()
   await s.dispose().catch(() => {})
   process.exit(0)
+}
+/** 客户端断开（如关闭 Codex 桌面端释放写锁）时分三段脉冲抢占完成会话归档与补删 */
+const scheduleReleaseBurst = () => {
+  for (const t of burstTimers) clearTimeout(t)
+  burstTimers.clear()
+  for (const delay of [250, 1200, 3000]) {
+    const timer = setTimeout(() => {
+      burstTimers.delete(timer)
+      if (leaving || !s.hasPendingSync) return
+      void ready
+        .then(async () => {
+          s.retryThreadArchives(true)
+          if (store.pendingDeleteThreads.length) await s.flushPendingThreadDeletes()
+        })
+        .catch((e) => log('释放锁抢占同步会话异常：' + (e as Error).message))
+    }, delay)
+    timer.unref?.()
+    burstTimers.add(timer)
+  }
 }
 
 // 数据读完之前先占住地址，避免同时启动两个后台
@@ -71,14 +101,17 @@ const server = createServer((socket) => {
   let known = false
   const send = (o: unknown) => void (!socket.destroyed && socket.write(JSON.stringify(o) + '\n'))
   socket.on('error', () => {})
-  socket.on('close', () => sockets.delete(socket))
+  socket.on('close', () => {
+    sockets.delete(socket)
+    if (!leaving && sockets.size === 0 && s.hasPendingSync) scheduleReleaseBurst()
+  })
   lines(socket, async (m) => {
     if (!known) {
       const given = Buffer.from(String(m.hello?.token ?? ''))
       if (given.length !== token.length || !timingSafeEqual(given, token)) return void socket.destroy()
       known = true
       sockets.add(socket)
-      return send({ hello: { version: APP_VERSION, busy: s.running > 0 } })
+      return send({ hello: { version: APP_VERSION, build: buildId, busy: s.running > 0 } })
     }
     if (m.method === 'quit') {
       if (s.running) return send({ id: m.id, error: { message: '正在执行任务', code: 'conflict' } })
@@ -119,6 +152,7 @@ server.listen(address, () => {
   ready = (async () => {
     s.ui = await kv.get('ui').catch(() => null)
     await s.init(args.includes('--resume'))
+    s.retryThreadArchives(true)
     await updater.init()
   })()
   const initCheck = setTimeout(() => void ready.then(() => updater.maybeAutoCheck()).catch((e) => log('首次检测更新异常：' + (e as Error).message)), UPDATE_INITIAL_DELAY_MS)
@@ -126,15 +160,22 @@ server.listen(address, () => {
 })
 for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, () => void quit())
 
+// 存在待归档或待删会话时每 2 秒快速检测一次写锁释放，第一时间完成同步
+setInterval(() => {
+  if (leaving || !s.hasPendingSync) return
+  void ready
+    .then(async () => {
+      s.retryThreadArchives()
+      if (store.pendingDeleteThreads.length) await s.flushPendingThreadDeletes()
+    })
+    .catch((e) => log('快速同步会话归档或补删异常：' + (e as Error).message))
+}, 2000)
+
 let tick = 0
 setInterval(() => {
   tick++
   // 有人看着看板时勤一些，否则只偶尔核对
   if (Date.now() - polled < 15e3 || (sockets.size && tick % 8 === 0)) void s.look()
-  if (tick % 5 === 0 && store.pendingDeleteThreads.length) {
-    void ready.then(() => s.flushPendingThreadDeletes()).catch((e) => log('后台补删会话异常：' + (e as Error).message))
-  }
-  if (tick % 5 === 0) void ready.then(() => s.retryThreadArchives()).catch((e) => log('后台重试会话归档异常：' + (e as Error).message))
   if (tick % 75 === 0) {
     void ready.then(() => updater.maybeAutoCheck()).catch((e) => log('定时检测更新异常：' + (e as Error).message))
   }
@@ -146,6 +187,6 @@ setInterval(() => {
     store.retry()
     if (tick % 15 === 0) feed.push('notice', `任务没有保存成功：${store.lastError}`)
   }
-  if (stay || sockets.size || s.running) idleAt = Date.now()
+  if (stay || sockets.size || s.running || s.hasActiveSync()) idleAt = Date.now()
   else if (Date.now() - idleAt > IDLE) void quit()
 }, 4000)

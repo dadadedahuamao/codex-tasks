@@ -1,4 +1,6 @@
 // src/service/server.ts
+import { createHash as createHash3 } from "node:crypto";
+import { readFileSync as readFileSync2 } from "node:fs";
 import { readFile as readFile2 } from "node:fs/promises";
 import path3 from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,10 +38,38 @@ async function secret(dir) {
 }
 
 // src/service/wire.ts
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash as createHash2 } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { mkdir as mkdir2 } from "node:fs/promises";
 import { connect as dial } from "node:net";
 import path2 from "node:path";
+function scriptBuildId(file) {
+  try {
+    return createHash2("sha256").update(readFileSync(file)).digest("hex").slice(0, 8);
+  } catch {
+    return void 0;
+  }
+}
+function launchBreakawayDaemon(exe, argv, cwd) {
+  if (process.platform !== "win32" || process.env.CODEX_TASKS_CODEX || process.env.CODEX_TASKS_HOME) return false;
+  try {
+    const cmdLine = [exe, ...argv].map((s) => `"${s.replace(/"/g, '\\"')}"`).join(" ");
+    const ps = [
+      "$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }",
+      "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $env:CT_CMD; CurrentDirectory = $env:CT_CWD; ProcessStartupInformation = $si }",
+      "if ($r.ReturnValue -ne 0) { exit 1 }"
+    ].join("; ");
+    const res = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps], {
+      env: { ...process.env, CT_CMD: cmdLine, CT_CWD: cwd },
+      windowsHide: true,
+      timeout: 5e3
+    });
+    return res.status === 0;
+  } catch {
+    return false;
+  }
+}
 function lines(s, fn) {
   let buf = "";
   s.setEncoding("utf8");
@@ -104,17 +134,22 @@ var Wire = class {
     return p;
   }
   async open() {
+    const build = scriptBuildId(this.script);
     const found = await this.reach();
     if (found) {
-      if (!newer(this.version, found.hello.version) || found.hello.busy) return found;
+      const outdated = newer(this.version, found.hello.version) || !!build && found.hello.build !== build;
+      if (!outdated || found.hello.busy) return found;
       await this.send(found.socket, "quit", {}).catch(() => {
       });
       found.socket.destroy();
       for (let i = 0; i < 50 && await this.reach(true); i++) await pause2(100);
     }
     await mkdir2(this.dir, { recursive: true });
-    spawn(process.execPath, [this.script, this.dir, ...this.resume ? ["--resume"] : []], { detached: true, stdio: "ignore", windowsHide: true, cwd: this.dir }).on("error", () => {
-    }).unref();
+    const argv = [this.script, this.dir, ...this.resume ? ["--resume"] : []];
+    if (!launchBreakawayDaemon(process.execPath, argv, this.dir)) {
+      spawn(process.execPath, argv, { detached: true, stdio: "ignore", windowsHide: true, cwd: this.dir }).on("error", () => {
+      }).unref();
+    }
     for (let i = 0; i < 100; i++) {
       await pause2(50 + i * 2);
       const l = await this.reach();
@@ -177,7 +212,14 @@ var dist = path3.dirname(fileURLToPath(import.meta.url));
 var home = homeOf(dist);
 if (home) process.env.CODEX_HOME ||= home;
 var wire = new Wire(dataDir(), daemonScript(dist), "1.4.0");
-var BOARD = `ui://codex-tasks/board-${"1.4.0"}`;
+var boardHash = (() => {
+  try {
+    return createHash3("sha256").update(readFileSync2(path3.join(dist, "board.html"))).digest("hex").slice(0, 8);
+  } catch {
+    return "live";
+  }
+})();
+var BOARD = `ui://codex-tasks/board-${"1.4.0"}-${boardHash}`;
 var VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 var svgIcon = async (file, theme) => ({
   src: "data:image/svg+xml;base64," + (await readFile2(path3.join(dist, "..", "assets", file))).toString("base64"),
