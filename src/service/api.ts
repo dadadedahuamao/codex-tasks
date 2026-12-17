@@ -93,9 +93,11 @@ export function makeApi(s: Service, feed: Feed, saveUi: (ui: unknown) => void = 
 const STATUS: Record<Status, string> = { todo: '未开始', running: '进行中', pending: '待处理', done: '已完成' }
 const line = (t: Task) => ({ code: code(t), title: t.title, project: t.projectName, status: STATUS[t.status], priority: t.priority, due: t.due, waiting_for: t.status === 'pending' ? t.run?.ask?.slice(0, 300) : undefined })
 
+/** 供会话工具调用创建任务，支持路径、项目名及当前会话项目占位回退 */
 async function create(s: Service, p: Params) {
   await s.refresh()
-  const want = String(p.project ?? '').trim()
+  const rawWant = String(p.project ?? '').trim()
+  const want = rawWant === '当前会话项目' || rawWant.toLowerCase() === 'current' ? '' : rawWant
   const flat = (x: string) => x.replace(/[\\/]+/g, '/').replace(/\/$/, '').toLowerCase()
   const last = (await s.snapshot()).prefer
   // 目录取最长的匹配，子目录也能找到所在项目
@@ -103,14 +105,16 @@ async function create(s: Service, p: Params) {
   const named = want && !byPath ? findProjects(s.projects, want) : []
   const exact = named.filter((x) => x.name.toLowerCase() === want.toLowerCase())
   const pick = exact.length === 1 ? exact[0] : named.length === 1 ? named[0] : undefined
-  const w = byPath ?? (pick && s.workspaces.find((x) => x.projectId === pick.id)) ?? (want ? undefined : s.workspaces.find((x) => x.id === last.workspaceId))
+  const w = byPath ?? (pick && s.workspaces.find((x) => x.projectId === pick.id)) ?? (want ? undefined : s.workspaces.find((x) => x.id === last.workspaceId) ?? s.workspaces[0])
   if (!w) throw new UserError(`请指定项目。可选：${(named.length ? named : s.projects).slice(0, 30).map((x) => x.name).join('、') || '还没有项目，请先在 Codex 里添加'}`, 'invalid_params')
   const r = await s.save({
     title: p.title, desc: p.description ?? '', accept: (Array.isArray(p.acceptance) ? p.acceptance : []).map((text: unknown) => ({ text: String(text), done: false })),
     projectId: w.projectId, workspaceId: w.id, model: last.model, effort: last.effort, access: 'ask', priority: p.priority ?? 'normal',
     worktree: !!p.worktree, start: p.start, due: p.due, run: !!p.run
   })
-  return { ...line(s.store.tasks.get(r.task.id)!), error: r.error }
+  const created = s.store.tasks.get(r.task.id)!
+  console.info(`codex-tasks tool.create 已建单：${code(created)} ${created.title}（${created.projectName}，run=${!!p.run}）`)
+  return { ...line(created), error: r.error }
 }
 function list(s: Service, p: Params) {
   const all = [...s.store.tasks.values()].filter((t) => !t.archivedAt && (!p.status || t.status === p.status)).sort((a, b) => b.updatedAt - a.updatedAt)

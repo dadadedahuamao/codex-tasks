@@ -1,4 +1,5 @@
 import { Help } from './help.tsx'
+import { PromptModal } from './prompt.tsx'
 // 应用根组件：载入数据、接收推送、执行操作、保存界面状态
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks'
 import type { Decision, DeleteResult, Meta, Settings, Snapshot, Status, Task, TaskInput, TaskView } from '../shared/types.ts'
@@ -17,7 +18,7 @@ export type ModalState =
   | { type: 'reject'; id: string; text?: string }
   | { type: 'run' | 'delete' | ConfirmType; id: string }
   | { type: 'deleteMany'; ids: string[] }
-  | { type: 'policy' | 'about' | 'feedback' }
+  | { type: 'policy' | 'about' | 'feedback' | 'prompt' }
 export interface PopState {
   type: 'project' | 'filter' | 'menu' | 'priority' | 'more'
   anchor: Anchor
@@ -700,6 +701,18 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
               <span>批量选择</span>
             </button>
           )}
+          <button
+            class="btn prompt-entry"
+            data-k="prompt"
+            title="粘贴截图或写下需求，生成精简建单提示词"
+            onClick={() => {
+              setPop(null)
+              openModal({ type: 'prompt' })
+            }}
+          >
+            <Icon n="sparkles" s />
+            <span>提示词建单</span>
+          </button>
           <button class="btn ghost" onClick={() => setDrawer('archive')}>
             <Icon n="archive" s />
             <span>归档</span>
@@ -728,6 +741,7 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
       {deleteTargets.length > 0 && <DeleteConfirm targets={deleteTargets} all={tasks} x={x} />}
       {t && modal?.type === 'reject' && <Reject t={t} text={modal.text} x={x} />}
       <Help openLink={api.openLink} x={x} modal={modal} pop={pop} say={say} />
+      {modal?.type === 'prompt' && <PromptModal onClose={x.closeModal} />}
       {modal?.type === 'policy' && <Policy x={x} />}
       {pop?.type === 'project' && <ProjectPop f={f} setF={setF} p={pop} all={live} x={x} />}
       {pop?.type === 'filter' && <FilterPop f={f} setF={setF} p={pop} x={x} />}

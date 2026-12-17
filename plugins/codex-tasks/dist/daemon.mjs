@@ -1340,16 +1340,139 @@ var Service = class {
       this.log(`随任务 ${code(t)} 同步${archived ? "归档" : "取消归档"} Codex 会话失败：${textOf(e)}`);
     }
   }
-  delete(id) {
-    return this.exclusive(id, async () => {
-      const t = this.need(id);
-      const live = this.lives.get(id);
-      if (live) await this.halt(t, live);
-      this.store.remove(id);
-      void this.cleanImages(this.imagesOf(t));
-      this.d.post("removed", { id });
-      return null;
-    });
+  /** 调用 Codex app-server 删除指定会话，若会话已不存在则幂等视为已清理 */
+  async deleteThread(threadId) {
+    try {
+      await this.read("thread/delete", { threadId }, 15e3);
+    } catch (e) {
+      const msg = textOf(e);
+      if (/not[_\s-]*found|no such thread|does not exist/i.test(msg)) {
+        this.log(`Codex 会话已不存在，幂等视为已清理：${threadId}`);
+        return;
+      }
+      throw new Error(`删除 Codex 会话 ${threadId} 失败：${msg}`);
+    }
+  }
+  /** 清除指定任务关联的定时推送、文件收集和撤销快照，避免残留异步引用 */
+  clearTaskRefs(id) {
+    const p = this.posting.get(id);
+    if (p) {
+      clearTimeout(p);
+      this.posting.delete(id);
+    }
+    const f = this.filing.get(id);
+    if (f) {
+      clearTimeout(f);
+      this.filing.delete(id);
+    }
+    for (const [k, u] of this.undos) if (u.before.id === id) this.undos.delete(k);
+  }
+  /** 执行任务删除及关联独占会话清理的核心逻辑，绝不删除项目代码、工作目录或工作树 */
+  async removeTasks(ids, initialSkipped, single) {
+    const deletedIds = [];
+    const skipped = [...initialSkipped];
+    const removed = [];
+    const imgs = [];
+    for (const id of ids) {
+      await this.exclusive(id, async () => {
+        const t = this.store.tasks.get(id);
+        if (!t) {
+          if (single) throw new UserError("任务已经不存在", "invalid_params");
+          return;
+        }
+        if (t.status === "running" || this.lives.has(id)) {
+          this.log(`拒绝删除进行中的任务：${code(t)}`);
+          if (single) throw new UserError("进行中的任务无法删除，请先停止", "conflict");
+          skipped.push({ id: t.id, code: code(t), title: t.title, reason: "进行中的任务无法删除，请先停止" });
+          return;
+        }
+        this.clearTaskRefs(id);
+        this.store.remove(id);
+        removed.push(t);
+        deletedIds.push(id);
+        imgs.push(...this.imagesOf(t));
+        this.d.post("removed", { id });
+        this.log(`已删除任务：${code(t)}（${t.title}）`);
+      });
+    }
+    if (!removed.length && skipped.length) throw new UserError("进行中的任务无法删除，请先停止", "conflict");
+    if (imgs.length) void this.cleanImages(imgs);
+    const remainingThreads = /* @__PURE__ */ new Set();
+    for (const rest of this.store.tasks.values()) {
+      if (rest.run?.thread) remainingThreads.add(rest.run.thread);
+    }
+    const retainedThreads = /* @__PURE__ */ new Set();
+    const exclusiveThreads = /* @__PURE__ */ new Map();
+    for (const t of removed) {
+      const threadId = t.run?.thread;
+      if (!threadId) continue;
+      if (remainingThreads.has(threadId)) {
+        if (!retainedThreads.has(threadId)) {
+          retainedThreads.add(threadId);
+          this.log(`保留共享会话 ${threadId}（仍有其他任务关联），已解除任务 ${code(t)} 关联`);
+        }
+      } else if (!exclusiveThreads.has(threadId)) {
+        exclusiveThreads.set(threadId, code(t));
+        this.log(`标记独占会话待清理：${threadId}（关联任务 ${code(t)}）`);
+      }
+    }
+    let deletedSessions = 0;
+    const sessionFailures = [];
+    for (const [sessionId, taskCode] of exclusiveThreads) {
+      try {
+        await this.deleteThread(sessionId);
+        deletedSessions++;
+        this.log(`已清理任务 ${taskCode} 关联会话：${sessionId}`);
+      } catch (e) {
+        const message = textOf(e);
+        this.log(`清理任务 ${taskCode} 关联会话失败（${sessionId}）：${message}`);
+        sessionFailures.push({ sessionId, taskCode, message });
+      }
+    }
+    const result = {
+      deletedIds,
+      skipped,
+      deletedSessions,
+      retainedSessions: retainedThreads.size,
+      sessionFailures
+    };
+    this.log(
+      `任务删除汇总：已删任务 ${result.deletedIds.length} 个，跳过 ${result.skipped.length} 个，已删会话 ${result.deletedSessions} 个，保留共享会话 ${result.retainedSessions} 个，会话清理失败 ${result.sessionFailures.length} 个`
+    );
+    return result;
+  }
+  /** 删除单个非进行中任务并同步清理其独占关联会话 */
+  async delete(id) {
+    this.writable();
+    const t = this.need(id);
+    if (t.status === "running" || this.lives.has(id)) {
+      this.log(`拒绝删除进行中的任务：${code(t)}`);
+      throw new UserError("进行中的任务无法删除，请先停止", "conflict");
+    }
+    this.log(`开始删除单个任务：${code(t)}`);
+    return this.removeTasks([id], [], true);
+  }
+  /** 批量删除任务并同步清理独占关联会话，自动跳过进行中任务 */
+  async deleteMany(ids) {
+    this.writable();
+    const unique = [...new Set((Array.isArray(ids) ? ids : []).filter((x) => typeof x === "string" && x.length > 0))];
+    if (!unique.length) return { deletedIds: [], skipped: [], deletedSessions: 0, retainedSessions: 0, sessionFailures: [] };
+    const targetIds = [];
+    const skipped = [];
+    for (const id of unique) {
+      const t = this.store.tasks.get(id);
+      if (!t) continue;
+      if (t.status === "running" || this.lives.has(id)) {
+        this.log(`批量删除跳过进行中的任务：${code(t)}`);
+        skipped.push({ id: t.id, code: code(t), title: t.title, reason: "进行中的任务无法删除，请先停止" });
+        continue;
+      }
+      targetIds.push(id);
+    }
+    if (!targetIds.length && skipped.length) throw new UserError("进行中的任务无法删除，请先停止", "conflict");
+    if (!targetIds.length) return { deletedIds: [], skipped: [], deletedSessions: 0, retainedSessions: 0, sessionFailures: [] };
+    this.log(`开始批量删除任务：待删 ${targetIds.length} 个，预跳过进行中 ${skipped.length} 个`);
+    return this.removeTasks(targetIds, skipped, false);
   }
   imagesOf(t) {
     return [...t.images ?? [], ...(t.accept ?? []).flatMap((a) => a?.images ?? [])];
@@ -1453,6 +1576,7 @@ function makeApi(s2, feed2, saveUi = () => {
     "task.archive": (p) => s2.archive(p.id),
     "task.restore": (p) => s2.restore(p.id),
     "task.delete": (p) => s2.delete(p.id),
+    "task.deleteMany": (p) => s2.deleteMany(p.ids),
     "task.undo": (p) => s2.undo(p.token),
     "image.put": (p) => s2.images.put(p),
     "image.thumb": (p) => s2.images.thumb(p.id),
@@ -1471,14 +1595,15 @@ var STATUS = { todo: "未开始", running: "进行中", pending: "待处理", do
 var line = (t) => ({ code: code(t), title: t.title, project: t.projectName, status: STATUS[t.status], priority: t.priority, due: t.due, waiting_for: t.status === "pending" ? t.run?.ask?.slice(0, 300) : void 0 });
 async function create(s2, p) {
   await s2.refresh();
-  const want = String(p.project ?? "").trim();
+  const rawWant = String(p.project ?? "").trim();
+  const want = rawWant === "当前会话项目" || rawWant.toLowerCase() === "current" ? "" : rawWant;
   const flat = (x) => x.replace(/[\\/]+/g, "/").replace(/\/$/, "").toLowerCase();
   const last = (await s2.snapshot()).prefer;
   const byPath = s2.workspaces.filter((w2) => want && (flat(want) + "/").startsWith(flat(w2.path) + "/")).sort((a, b) => b.path.length - a.path.length)[0];
   const named = want && !byPath ? findProjects(s2.projects, want) : [];
   const exact = named.filter((x) => x.name.toLowerCase() === want.toLowerCase());
   const pick = exact.length === 1 ? exact[0] : named.length === 1 ? named[0] : void 0;
-  const w = byPath ?? (pick && s2.workspaces.find((x) => x.projectId === pick.id)) ?? (want ? void 0 : s2.workspaces.find((x) => x.id === last.workspaceId));
+  const w = byPath ?? (pick && s2.workspaces.find((x) => x.projectId === pick.id)) ?? (want ? void 0 : s2.workspaces.find((x) => x.id === last.workspaceId) ?? s2.workspaces[0]);
   if (!w) throw new UserError(`请指定项目。可选：${(named.length ? named : s2.projects).slice(0, 30).map((x) => x.name).join("、") || "还没有项目，请先在 Codex 里添加"}`, "invalid_params");
   const r = await s2.save({
     title: p.title,
@@ -1495,7 +1620,9 @@ async function create(s2, p) {
     due: p.due,
     run: !!p.run
   });
-  return { ...line(s2.store.tasks.get(r.task.id)), error: r.error };
+  const created = s2.store.tasks.get(r.task.id);
+  console.info(`codex-tasks tool.create 已建单：${code(created)} ${created.title}（${created.projectName}，run=${!!p.run}）`);
+  return { ...line(created), error: r.error };
 }
 function list(s2, p) {
   const all = [...s2.store.tasks.values()].filter((t) => !t.archivedAt && (!p.status || t.status === p.status)).sort((a, b) => b.updatedAt - a.updatedAt);
