@@ -64,8 +64,7 @@ test('插件入口、后台和执行', { skip: !existsSync(path.join(plugin, 'di
   const of = async () => (await read(b, 'snapshot')).value.tasks[0]
   let t: any
   await until(async () => (t = await of()).run?.request, 15e3)
-  const changes = await read(b, 'events', { since: y.value.seq })
-  assert.ok(changes.value.list.some((c: any) => c[0] === 'task'))
+  await until(async () => (await read(b, 'events', { since: y.value.seq })).value.list.some((c: any) => c[0] === 'task'), 5e3)
   assert.match((await a.tool('list_tasks', { status: 'pending' })).structuredContent.tasks[0].waiting_for, /pnpm add lru-cache/)
 
   // 关闭全部入口，后台继续执行，重新打开后能接着看到
