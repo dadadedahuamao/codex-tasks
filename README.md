@@ -4,7 +4,7 @@
   <p><strong>面向 OpenAI Codex 桌面端的跨项目任务看板插件</strong></p>
   <p>Codex 原生双皮肤 MCP App、三视图与拖拽流转、模型与推理强度、3 档权限审批、粘贴图片与验收标准、Git Worktree 隔离、单实例自动接管后台与常驻模式</p>
   <p>
-    <a href="https://github.com/dadadedahuamao/codex-tasks"><img src="https://img.shields.io/badge/Version-v1.4.0-2563eb" height="20" alt="Version v1.4.0" /></a>
+    <a href="https://github.com/dadadedahuamao/codex-tasks"><img src="https://img.shields.io/badge/Version-v1.5.0-2563eb" height="20" alt="Version v1.5.0" /></a>
     <img src="https://img.shields.io/badge/Codex-Desktop%20MCP%20App-0f172a" height="20" alt="Codex Desktop MCP App" />
     <img src="https://img.shields.io/badge/Node.js-%3E%3D20-339933" height="20" alt="Node.js >= 20" />
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-475569" height="20" alt="Platform" />
@@ -257,6 +257,11 @@ npm run check
 ---
 
 ## 更新日志
+
+### v1.5.0
+- 后台改为脱离宿主进程组独立保活，支持在关闭 Codex 释放写锁后抢占完成会话归档与清理，归档与恢复时实时透出占用等待状态提示，并打破页面与后台缓存
+- 修复 Windows 运行 Codex 时安装脚本刷新插件缓存被拒绝的问题
+- 修复列表视图操作列与更新时间重叠问题，将「执行任务」按钮统一为白色次按钮
 
 ### v1.4.0
 - 进行中任务卡片与操作菜单新增「补充要求」实时插话入口，无需中断当前任务即可追加指令
