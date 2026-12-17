@@ -1990,7 +1990,7 @@ var connect = async (cwd) => {
     })
   };
   try {
-    await link.call("initialize", { clientInfo: { name: "codex-tasks", title: "Codex Tasks", version: "1.0.5" }, capabilities: { experimentalApi: true } }, 3e4);
+    await link.call("initialize", { clientInfo: { name: "codex-tasks", title: "Codex Tasks", version: "1.0.6" }, capabilities: { experimentalApi: true } }, 3e4);
     send({ method: "initialized" });
   } catch (e) {
     void link.close();
@@ -2074,7 +2074,7 @@ var server = createServer((socket) => {
       if (given.length !== token.length || !timingSafeEqual(given, token)) return void socket.destroy();
       known = true;
       sockets.add(socket);
-      return send({ hello: { version: "1.0.5", busy: s.running > 0 } });
+      return send({ hello: { version: "1.0.6", busy: s.running > 0 } });
     }
     if (m.method === "quit") {
       if (s.running) return send({ id: m.id, error: { message: "正在执行任务", code: "conflict" } });
@@ -2108,7 +2108,7 @@ if (process.platform !== "win32") {
   await rm3(address, { force: true });
 }
 server.listen(address, () => {
-  log(`启动 ${"1.0.5"}，进程 ${process.pid}`);
+  log(`启动 ${"1.0.6"}，进程 ${process.pid}`);
   if (stay) console.log("看板的后台已启动。关闭 Codex 后任务会继续执行，按 Ctrl + C 停止。");
   ready = (async () => {
     s.ui = await kv.get("ui").catch(() => null);
