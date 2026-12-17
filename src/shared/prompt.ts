@@ -10,9 +10,9 @@ export interface PromptInput {
 }
 
 export const FIXED_RULE = `按我的要求核对对象和数量，信息不足时只问缺口。
-使用 Codex Tasks 任务看板的 create_task 逐项建单，按下方项目和默认状态执行，权限默认沿用看板默认设置（不额外传 access 降级），单项另有要求时以该项为准。
+直接调用 Codex Tasks 任务看板的 create_task（或 mcp__codex_tasks__create_task）逐项建单，按下方项目和默认状态执行，权限默认沿用看板默认设置（不额外传 access 降级），单项另有要求时以该项为准。
 标题写对象和目标，描述用一句话写清交付物和必要约束。
-建单时不查库、不搜代码、不预设结论，分析和方案留到任务执行时完成。`
+建单时不查库、不搜代码、不预设结论，分析和方案留到任务执行时完成；建单完成后仅用一两句话简短汇报编号与状态。`
 
 /** 统一路径分隔符为正斜杠，便于展示和跨平台搜索 */
 export function normalizeDisplayPath(raw?: string): string {

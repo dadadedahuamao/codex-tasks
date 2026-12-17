@@ -62,12 +62,12 @@ export function makeApi(s: Service, feed: Feed, saveUi: (ui: unknown) => void = 
         ...(typeof p.archiveChatWithTask === 'boolean' ? { archiveChatWithTask: p.archiveChatWithTask } : {}),
         ...(Object.hasOwn(p, 'taskDefaults') ? { taskDefaults: p.taskDefaults } : {})
       }),
-    // 优先复用已缓存的工作区与模型列表，仅在未命中时全量刷新，避免建单前重复扫描全部 Git 仓库
+    // 优先复用已缓存的工作区与模型列表，仅在未命中时全量刷新，并采用低推理强度加速建单
     'prompt.start': async (p) => {
       const hit = s.workspaces.some((item) => item.id === p.workspaceId && item.projectId === p.projectId)
       if (!hit || !s.codex.models.length) await s.refresh()
       const defaults = s.store.settings.taskDefaults
-      return s.startPrompt(p as PromptInput, { ...modelFor(s, defaults, {}), access: accessFor(defaults) })
+      return s.startPrompt(p as PromptInput, { ...promptModelFor(s, defaults), access: accessFor(defaults) })
     },
     'task.save': (p) => s.save(p as TaskInput),
     'task.patch': (p) => s.patch(p.id, p),
@@ -135,6 +135,24 @@ function modelFor(s: Service, defaults: TaskDefaults | undefined, requested: { m
   }
   const effort = validEffort(requested.effort) ?? (reqModel && reqModel.id !== defModel ? undefined : validEffort(defaults?.effort))
   return { model, effort }
+}
+
+/** 解析提示词建单会话使用的模型与低推理强度，减少拆单环节的思考耗时 */
+function promptModelFor(s: Service, defaults: TaskDefaults | undefined) {
+  const base = modelFor(s, defaults, {})
+  const targetId = base.model ?? s.codex.model
+  const targetObj = targetId
+    ? s.codex.models.find((m) => m.id === targetId || m.name.toLowerCase() === targetId.toLowerCase())
+    : undefined
+  const efforts = targetObj?.efforts ?? []
+  const effort = !efforts.length
+    ? 'low'
+    : efforts.includes('low')
+      ? 'low'
+      : efforts.includes('minimal')
+        ? 'minimal'
+        : base.effort
+  return { model: base.model, effort }
 }
 
 /** 解析本次建单的执行权限，优先显式传参，否则使用默认设置，未配置时默认完全访问 */

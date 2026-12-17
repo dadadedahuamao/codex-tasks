@@ -29,9 +29,9 @@ import { randomUUID } from "node:crypto";
 
 // src/shared/prompt.ts
 var FIXED_RULE = `按我的要求核对对象和数量，信息不足时只问缺口。
-使用 Codex Tasks 任务看板的 create_task 逐项建单，按下方项目和默认状态执行，权限默认沿用看板默认设置（不额外传 access 降级），单项另有要求时以该项为准。
+直接调用 Codex Tasks 任务看板的 create_task（或 mcp__codex_tasks__create_task）逐项建单，按下方项目和默认状态执行，权限默认沿用看板默认设置（不额外传 access 降级），单项另有要求时以该项为准。
 标题写对象和目标，描述用一句话写清交付物和必要约束。
-建单时不查库、不搜代码、不预设结论，分析和方案留到任务执行时完成。`;
+建单时不查库、不搜代码、不预设结论，分析和方案留到任务执行时完成；建单完成后仅用一两句话简短汇报编号与状态。`;
 function normalizeDisplayPath(raw) {
   return raw ? raw.replace(/\\/g, "/").replace(/\/+$/, "") : "";
 }
@@ -2027,12 +2027,12 @@ function makeApi(s2, feed2, saveUi = () => {
       ...typeof p.archiveChatWithTask === "boolean" ? { archiveChatWithTask: p.archiveChatWithTask } : {},
       ...Object.hasOwn(p, "taskDefaults") ? { taskDefaults: p.taskDefaults } : {}
     }),
-    // 优先复用已缓存的工作区与模型列表，仅在未命中时全量刷新，避免建单前重复扫描全部 Git 仓库
+    // 优先复用已缓存的工作区与模型列表，仅在未命中时全量刷新，并采用低推理强度加速建单
     "prompt.start": async (p) => {
       const hit = s2.workspaces.some((item) => item.id === p.workspaceId && item.projectId === p.projectId);
       if (!hit || !s2.codex.models.length) await s2.refresh();
       const defaults = s2.store.settings.taskDefaults;
-      return s2.startPrompt(p, { ...modelFor(s2, defaults, {}), access: accessFor(defaults) });
+      return s2.startPrompt(p, { ...promptModelFor(s2, defaults), access: accessFor(defaults) });
     },
     "task.save": (p) => s2.save(p),
     "task.patch": (p) => s2.patch(p.id, p),
@@ -2094,6 +2094,14 @@ function modelFor(s2, defaults, requested) {
   };
   const effort = validEffort(requested.effort) ?? (reqModel && reqModel.id !== defModel ? void 0 : validEffort(defaults?.effort));
   return { model, effort };
+}
+function promptModelFor(s2, defaults) {
+  const base = modelFor(s2, defaults, {});
+  const targetId = base.model ?? s2.codex.model;
+  const targetObj = targetId ? s2.codex.models.find((m) => m.id === targetId || m.name.toLowerCase() === targetId.toLowerCase()) : void 0;
+  const efforts = targetObj?.efforts ?? [];
+  const effort = !efforts.length ? "low" : efforts.includes("low") ? "low" : efforts.includes("minimal") ? "minimal" : base.effort;
+  return { model: base.model, effort };
 }
 function accessFor(defaults, requested) {
   const pick = (val) => val && ACCESS_SET2.has(val) ? val : void 0;

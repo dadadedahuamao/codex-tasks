@@ -155,5 +155,25 @@ test('提示词建单会话保留看板插件且仅在释放连接后打开，�
   await api('tool.create', { title: '秒级建单', project: world.root, run: false })
   assert.equal(world.log.filter((x: any[]) => x[0] === 'project/list').length, projectListBefore)
 
+  // 默认配置使用高推理强度时，建单会话优先采用低推理强度提速，实际建出的任务仍沿用默认高强度
+  s.saveSettings({ taskDefaults: { model: 'm-fast', effort: 'high', access: 'full' } })
+  const fastRes = await api('prompt.start', {
+    projectId: 'p1',
+    workspaceId: world.root,
+    images: [],
+    status: '待执行',
+    request: '快速拆单'
+  }) as { thread: string }
+  assert.ok(fastRes.thread)
+  const promptTurn = world.log.filter((x: any[]) => x[0] === 'turn/start').at(-1)[1]
+  assert.equal(promptTurn.model, 'm-fast')
+  assert.equal(promptTurn.effort, 'low')
+  await until(() => !s.running)
+
+  await api('tool.create', { title: '沿用高推理任务', project: world.root, run: false })
+  const highTask = [...store.tasks.values()].find((t) => t.title === '沿用高推理任务')!
+  assert.equal(highTask.model, 'm-fast')
+  assert.equal(highTask.effort, 'high')
+
   await s.dispose()
 })
