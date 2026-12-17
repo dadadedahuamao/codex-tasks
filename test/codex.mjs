@@ -69,13 +69,25 @@ export class Conn {
       case 'account/read':
         return { account: w.account, requiresOpenaiAuth: true }
       case 'thread/start': {
-        const t = { id: 'th' + ++w.n, turns: [], cwd: p.cwd, updatedAt: ++w.clock }
+        const t = { id: 'th' + ++w.n, turns: [], queue: [], settings: null, cwd: p.cwd, updatedAt: ++w.clock }
         w.threads.set(t.id, t)
         w.owner.set(t.id, this)
         return { thread: { ...t, turns: [] } }
       }
-      case 'thread/resume':
-        return { thread: this.own(p.threadId) }
+      case 'thread/resume': {
+        const t = this.own(p.threadId)
+        if (t.queue?.length && !w.deaf) {
+          const item = t.queue.shift()
+          setTimeout(() => this.play(t, item.input), 5 * w.step)
+        }
+        return { thread: t }
+      }
+      case 'thread/settings/update': {
+        const t = w.threads.get(p.threadId)
+        if (!t) throw new Error(`no rollout found for thread id ${p.threadId}`)
+        t.settings = structuredClone(p)
+        return {}
+      }
       case 'thread/name/set':
         w.threads.get(p.threadId).name = p.name
         return {}
@@ -105,9 +117,27 @@ export class Conn {
         return { data: p.includedThreadIds.map((id) => w.threads.get(id)).filter(Boolean).map(({ id, updatedAt }) => ({ id, updatedAt })) }
       case 'thread/queue/add': {
         const t = w.threads.get(p.threadId)
+        if (!t) throw new Error(`no rollout found for thread id ${p.threadId}`)
+        const entry = { id: 'qsub' + ++w.n, input: p.input, clientUserMessageId: p.clientUserMessageId }
         const who = w.owner.get(p.threadId)
-        if (who && !w.deaf) setTimeout(() => who.play(t, p.input), 5 * w.step)
-        return {}
+        if (who && !w.deaf) {
+          setTimeout(() => who.play(t, p.input), 5 * w.step)
+        } else {
+          ;(t.queue ??= []).push(entry)
+        }
+        return { queuedSubmission: entry }
+      }
+      case 'thread/queue/list': {
+        const t = w.threads.get(p.threadId)
+        return { data: structuredClone((t?.queue ?? []).slice(0, p.limit ?? 10)), nextCursor: null }
+      }
+      case 'thread/queue/delete': {
+        const t = w.threads.get(p.threadId)
+        const list = t?.queue ?? []
+        const idx = list.findIndex((x) => x.id === p.queuedSubmissionId)
+        if (idx < 0) return { deleted: false }
+        list.splice(idx, 1)
+        return { deleted: true }
       }
       case 'turn/start': {
         const t = this.own(p.threadId)
@@ -234,6 +264,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     try {
       const result = await c.call(m.method, m.params)
       if (m.method === 'thread/delete') removeSaved(m.params?.threadId)
+      else if (/^thread\/(start|name\/set|settings\/update|queue\/add|queue\/delete)$/.test(m.method)) save()
       send({ id: m.id, result })
     } catch (e) {
       send({ id: m.id, error: { code: -32600, message: e.message } })

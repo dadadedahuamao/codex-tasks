@@ -33,11 +33,44 @@ const log = (m: string) => void appendFile(logFile, `${new Date().toISOString()}
 process.on('uncaughtException', (e) => log('异常：' + (e.stack ?? e.message)))
 process.on('unhandledRejection', (e) => log('异常：' + ((e as Error)?.stack ?? String(e))))
 
-const launch = (url: string) =>
+const launch = (url: string, background = false) =>
   new Promise<void>((ok, no) => {
-    const [cmd, ...args] = process.platform === 'win32' ? ['rundll32.exe', 'url.dll,FileProtocolHandler', url] : process.platform === 'darwin' ? ['open', url] : ['xdg-open', url]
+    const [cmd, ...args] =
+      process.platform === 'win32'
+        ? ['rundll32.exe', 'url.dll,FileProtocolHandler', url]
+        : process.platform === 'darwin'
+          ? background
+            ? ['open', '-g', url]
+            : ['open', url]
+          : ['xdg-open', url]
     execFile(cmd!, args, { windowsHide: true }, (e) => (e ? no(new Error('无法打开 Codex 会话')) : ok()))
   })
+
+/** 最近收到桌面端看板心跳的时间与进程探测缓存 */
+let desktopSeenAt = 0
+let desktopProbeCache: { at: number; online: boolean } | undefined
+/** 检测本机 Codex 桌面客户端是否处于运行状态，优先复用前端心跳并缓存进程探测结果 */
+const isDesktopRunning = async (): Promise<boolean> => {
+  // 指定外部/测试 Codex 程序时与真实桌面端隔离，避免测试误唤醒本机客户端
+  if (process.env.CODEX_TASKS_CODEX && process.env.CODEX_TASKS_ALLOW_WAKE !== '1') return false
+  const now = Date.now()
+  if (now - desktopSeenAt < 3e4) return true
+  if (desktopProbeCache && now - desktopProbeCache.at < 3000) return desktopProbeCache.online
+  const online = await new Promise<boolean>((resolve) => {
+    if (process.platform === 'win32') {
+      execFile('tasklist.exe', ['/FI', 'IMAGENAME eq ChatGPT.exe', '/NH'], { windowsHide: true, timeout: 3000 }, (err, out) => {
+        resolve(!err && /chatgpt\.exe/i.test(String(out ?? '')))
+      })
+      return
+    }
+    const [cmd, args] = process.platform === 'darwin' ? ['pgrep', ['-f', 'Codex\\.app/Contents/MacOS']] : ['pgrep', ['-fi', 'codex']]
+    execFile(cmd, args, { timeout: 3000 }, (err) => resolve(!err))
+  })
+  desktopProbeCache = { at: Date.now(), online }
+  return online
+}
+/** 通过官方静默深链唤醒运行中的 Codex 桌面客户端接管已入队会话 */
+const wake = (threadId: string) => launch(`codex://threads/wake/${threadId}`, true)
 
 await mkdir(dir, { recursive: true })
 if ((await stat(logFile).catch(() => null))?.size! > 1 << 20) await rm(logFile, { force: true })
@@ -45,7 +78,7 @@ const token = Buffer.from(await secret(dir))
 const kv = fileKV(path.join(dir, 'data'))
 const feed = new Feed()
 const store = new Store(kv, log)
-const s = new Service({ store, connect, dir, log, launch, post: (event, payload) => feed.push(event, payload as never) })
+const s = new Service({ store, connect, dir, log, launch: (url) => launch(url, false), desktopOnline: isDesktopRunning, wake, post: (event, payload) => feed.push(event, payload as never) })
 const updater = new Updater({
   currentVersion: APP_VERSION,
   repo: 'dadadedahuamao/codex-tasks',
@@ -119,6 +152,10 @@ const server = createServer((socket) => {
       return void quit()
     }
     if (m.method === 'events') polled = Date.now()
+    if (m.params?.desktop === true) {
+      desktopSeenAt = Date.now()
+      s.noteDesktopOnline()
+    }
     try {
       await ready
       send({ id: m.id, result: (await api(m.method, m.params)) ?? null })
@@ -160,16 +197,18 @@ server.listen(address, () => {
 })
 for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, () => void quit())
 
-// 存在待归档或待删会话时每 2 秒快速检测一次写锁释放，第一时间完成同步
+// 存在待归档、待删会话或客户端托管运行中的任务时高频巡检，第一时间同步状态与写锁释放
 setInterval(() => {
-  if (leaving || !s.hasPendingSync) return
+  if (leaving) return
+  if (s.hasOutsideRunning) void ready.then(() => s.look()).catch((e) => log('同步客户端运行中会话异常：' + (e as Error).message))
+  if (!s.hasPendingSync) return
   void ready
     .then(async () => {
       s.retryThreadArchives()
       if (store.pendingDeleteThreads.length) await s.flushPendingThreadDeletes()
     })
     .catch((e) => log('快速同步会话归档或补删异常：' + (e as Error).message))
-}, 2000)
+}, 1800)
 
 let tick = 0
 setInterval(() => {
@@ -187,6 +226,6 @@ setInterval(() => {
     store.retry()
     if (tick % 15 === 0) feed.push('notice', `任务没有保存成功：${store.lastError}`)
   }
-  if (stay || sockets.size || s.running || s.hasActiveSync()) idleAt = Date.now()
+  if (stay || sockets.size || s.running || s.hasOutsideRunning || s.hasActiveSync()) idleAt = Date.now()
   else if (Date.now() - idleAt > IDLE) void quit()
 }, 4000)

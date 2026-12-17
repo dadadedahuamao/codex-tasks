@@ -67,7 +67,11 @@ export function makeApi(s: Service, feed: Feed, saveUi: (ui: unknown) => void = 
       const hit = s.workspaces.some((item) => item.id === p.workspaceId && item.projectId === p.projectId)
       if (!hit || !s.codex.models.length) await s.refresh()
       const defaults = s.store.settings.taskDefaults
-      return s.startPrompt(p as PromptInput, { ...promptModelFor(s, defaults), access: accessFor(defaults) })
+      return s.startPrompt(p as PromptInput, { ...promptModelFor(s, defaults), access: accessFor(defaults) }, !!p.inApp)
+    },
+    'prompt.open': async (p) => {
+      await s.openThreadUrl(String(p.url ?? ''))
+      return null
     },
     'task.save': (p) => s.save(p as TaskInput),
     'task.patch': (p) => s.patch(p.id, p),

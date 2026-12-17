@@ -25,6 +25,10 @@ export interface Deps {
   git?: typeof gitApi
   /** 用系统默认方式打开链接 */
   launch?: (url: string) => Promise<void>
+  /** 判断 Codex 桌面客户端当前是否在线，用于决定是否优先交由客户端同进程执行 */
+  desktopOnline?: () => Promise<boolean>
+  /** 通过官方静默深链唤醒 Codex 桌面客户端接管已入队会话 */
+  wake?: (threadId: string) => Promise<void>
   /** 等待时间的倍率，测试时缩短 */
   pace?: number
 }
@@ -60,8 +64,15 @@ const FILES_FOR = 8e3
 const READER_FOR = 12e4
 /** 排队的回复多久没有开始处理就提醒用户 */
 const QUEUE_WAIT = 6e4
+/** 唤醒 Codex 桌面客户端后等待其消费队列的最长时间与轮询间隔 */
+const WAKE_WAIT = 4500
+const WAKE_POLL = 180
+/** 唤醒客户端超时回退后的冷却时间，避免客户端不支持时每次重复等待 */
+const WAKE_COOLDOWN = 6e4
 /** 别处进行的一轮多久没有动静就不再当作进行中 */
 const OUTSIDE_WAIT = 30 * 6e4
+/** 普通任务会话默认禁用的看板插件编号 */
+const BOARD_PLUGIN_ID = 'codex-tasks@codex-tasks'
 /** 待补删会话在队列中的最长保留时间（7 天） */
 const PENDING_DELETE_TTL = 7 * DAY
 /** 非写锁占用类错误允许连续重试的最大次数 */
@@ -113,6 +124,10 @@ export class Service {
   /** 会话最近一次的更新时间，没有变化就不必再读 */
   private seen = new Map<string, number>()
   private active = new Map<string, number>()
+  /** 外部（客户端托管）会话中已经同步到动态流的条目编号集合，防止轮询重复计入 */
+  private syncedItems = new Map<string, Set<string>>()
+  /** 客户端唤醒回退后的冷却截止时间 */
+  private wakeCoolUntil = 0
   private looking = false
   private flushingDeletes = false
   /** 会话归档依次执行，避免归档和撤销交错 */
@@ -139,6 +154,17 @@ export class Service {
   /** 正在执行或正在处理的数量，不为零时后台不能退出 */
   get running() {
     return this.lives.size + this.busy.size
+  }
+  /** 是否存在交由 Codex 桌面客户端运行中的任务，用于加快只读轮询与保持后台活跃 */
+  get hasOutsideRunning(): boolean {
+    for (const t of this.store.tasks.values()) {
+      if (!t.archivedAt && t.status === 'running' && t.run?.outside) return true
+    }
+    return false
+  }
+  /** 收到前端桌面端在线信号时立即清除唤醒冷却，恢复优先交由客户端无锁执行 */
+  noteDesktopOnline() {
+    this.wakeCoolUntil = 0
   }
   /** 是否存在尚未完成的会话归档或延迟补删待办 */
   get hasPendingSync(): boolean {
@@ -506,9 +532,88 @@ export class Service {
     if (!thread?.id) throw new UserError('创建会话失败，未收到会话编号')
     return thread.id
   }
+  /** 判断当前是否具备唤醒 Codex 桌面客户端同进程执行的条件 */
+  private async canTryWake(): Promise<boolean> {
+    if (!this.d.wake || this.now() < this.wakeCoolUntil) return false
+    if (!this.d.desktopOnline) return true
+    return this.d.desktopOnline().catch(() => false)
+  }
+  /** 构造供 thread/settings/update 持久化写入的沙盒策略对象 */
+  private sandboxPolicyFor(access: Access, cwd: string) {
+    if (access === 'full') return { type: 'dangerFullAccess' }
+    return { type: 'workspaceWrite', writableRoots: [cwd], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+  }
+  /** 将任务的模型、推理强度、沙盒权限及插件开关持久化写入会话配置，确保客户端跨进程恢复时完整继承 */
+  private async saveThreadSettings(link: Link, threadId: string, cwd: string, t: Pick<Task, 'model' | 'effort' | 'access'>, allowPlugin: boolean) {
+    await link
+      .call('thread/settings/update', {
+        threadId,
+        approvalPolicy: POLICY[t.access].approvalPolicy,
+        approvalsReviewer: POLICY[t.access].approvalsReviewer,
+        sandboxPolicy: this.sandboxPolicyFor(t.access, cwd),
+        ...(t.model ? { model: t.model } : {}),
+        ...(t.effort ? { effort: t.effort } : {}),
+        disabledPluginIds: allowPlugin ? [] : [BOARD_PLUGIN_ID]
+      })
+      .catch((e) => this.log(`持久化会话配置失败（${threadId}，将沿用默认配置）：${textOf(e)}`))
+  }
+  /** 无锁入队消息并静默唤醒 Codex 桌面客户端接管执行，超时未消费时安全撤回并返回回退标记 */
+  private async handoffToClient(threadId: string, input: unknown, prevTurnId?: string): Promise<{ handedOff: boolean; turn?: Any }> {
+    const clientMsgId = `codex-tasks-${this.now().toString(36)}-${randomUUID().slice(0, 6)}`
+    let queuedId: string | undefined
+    try {
+      const added = await this.read('thread/queue/add', { threadId, clientUserMessageId: clientMsgId, input })
+      queuedId = added?.queuedSubmission?.id
+    } catch (e) {
+      this.log(`入队等待客户端接管失败（${threadId}），将回退本地连接：${textOf(e)}`)
+      return { handedOff: false }
+    }
+    const cancelQueued = async () => {
+      if (!queuedId) return false
+      try {
+        const res = await this.read('thread/queue/delete', { threadId, queuedSubmissionId: queuedId })
+        return res?.deleted === false
+      } catch (e) {
+        this.log(`撤回未消费队列消息异常（${threadId}）：${textOf(e)}`)
+        return false
+      }
+    }
+    try {
+      await this.d.wake!(threadId)
+    } catch (e) {
+      this.log(`发送客户端静默唤醒失败（${threadId}），将回退本地连接：${textOf(e)}`)
+      const alreadyConsumed = await cancelQueued()
+      return alreadyConsumed ? { handedOff: true } : { handedOff: false }
+    }
+    const waitMs = Math.max(40, Math.round(WAKE_WAIT * this.pace))
+    const pollMs = Math.max(8, Math.round(WAKE_POLL * this.pace))
+    const deadline = Date.now() + waitMs
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, pollMs))
+      const list = await this.read('thread/queue/list', { threadId, limit: 10 }).catch(() => undefined)
+      const items: Any[] = Array.isArray(list?.data) ? list.data : []
+      const stillQueued = queuedId ? items.some((x) => x?.id === queuedId) : items.length > 0
+      if (!stillQueued) {
+        const latest = await this.latest(threadId).catch(() => undefined)
+        const turn = latest && latest.id !== prevTurnId ? latest : undefined
+        this.log(`Codex 桌面客户端已无锁接管会话：${threadId}${turn?.id ? `（turn=${turn.id}）` : ''}`)
+        return { handedOff: true, turn }
+      }
+    }
+    const consumedOnCancel = await cancelQueued()
+    if (consumedOnCancel) {
+      const latest = await this.latest(threadId).catch(() => undefined)
+      const turn = latest && latest.id !== prevTurnId ? latest : undefined
+      this.log(`Codex 桌面客户端在撤回前完成接管：${threadId}`)
+      return { handedOff: true, turn }
+    }
+    this.wakeCoolUntil = this.now() + WAKE_COOLDOWN
+    this.log(`Codex 桌面客户端未在 ${waitMs}ms 内接管会话 ${threadId}，已撤回排队消息并回退本地连接`)
+    return { handedOff: false }
+  }
 
-  /** 在已登记的工作区启动独立会话，复用任务执行的连接生命周期和人工授权通道 */
-  async startPrompt(v: PromptInput, defaults: { model?: string; effort?: string; access: Access }) {
+  /** 在已登记的工作区启动独立会话，优先交由 Codex 桌面客户端无锁接管并立即打开，客户端离线时回退本地连接 */
+  async startPrompt(v: PromptInput, defaults: { model?: string; effort?: string; access: Access }, deferOpen = false) {
     this.writable()
     if (!Array.isArray(v.images) || !v.images.every(Images.valid)) throw new UserError('图片编号无效，请重新添加图片')
     if (typeof v.request !== 'string' || (!v.request.trim() && !v.images.length)) throw new UserError('请填写需求或添加图片')
@@ -535,10 +640,26 @@ export class Service {
     this.log(`正在启动建单会话：${projectName}，${v.status}，图片 ${v.images.length} 张`)
     return this.exclusive(t.id, async () => {
       let link: Link | undefined
+      const payload = this.input(text, v.images)
       try {
         link = await this.d.connect(cwd, { allowPlugin: true })
         run.thread = await this.newSession(t, link, cwd)
-        await this.begin(t, run, link, this.input(text, v.images), true)
+        if (await this.canTryWake()) {
+          await link.call('thread/name/set', { threadId: run.thread, name: cut(`提示词建单 · ${projectName}`, 80) }).catch((e) => this.log('建单会话命名失败：' + textOf(e)))
+          await this.saveThreadSettings(link, run.thread, cwd, t, true)
+          await link.close()
+          link = undefined
+          const handoff = await this.handoffToClient(run.thread, payload)
+          if (handoff.handedOff) {
+            const url = `codex://threads/${run.thread}`
+            if (!deferOpen) await this.d.launch?.(url).catch((e) => this.log('自动打开建单会话失败：' + textOf(e)))
+            this.log(`已由 Codex 桌面客户端无锁接管建单会话：${run.thread}`)
+            return { thread: run.thread, opened: true, url }
+          }
+          link = await this.d.connect(cwd, { allowPlugin: true })
+          await link.call('thread/resume', { threadId: run.thread, excludeTurns: true, model: t.model ?? null, ...POLICY[t.access] })
+        }
+        await this.begin(t, run, link, payload, true)
       } catch (error) {
         await link?.close()
         this.log(`建单会话启动失败：${(error as Error)?.name}`)
@@ -550,6 +671,7 @@ export class Service {
     })
   }
 
+  /** 启动任务执行，优先预建落盘并唤醒 Codex 桌面客户端同进程无锁执行，离线或未接管时回退本地连接 */
   run(id: string, mode: 'here' | 'new') {
     return this.exclusive(id, async () => {
       const t = this.need(id)
@@ -577,9 +699,34 @@ export class Service {
         link = await this.d.connect(cwd)
         run.thread = await this.newSession(t, link, cwd)
         await link.call('thread/name/set', { threadId: run.thread, name: cut(`${code(t)} ${t.title}`, 80) }).catch((e) => this.log('会话命名失败：' + textOf(e)))
-        pushFeed(run, { at: run.startedAt, kind: 'start', text: '启动 Codex', detail: run.branch || run.path })
         const { text, pics } = this.brief(t)
-        await this.begin(t, run, link, this.input(text, pics))
+        const payload = this.input(text, pics)
+        if (await this.canTryWake()) {
+          await this.saveThreadSettings(link, run.thread, cwd, t, false)
+          await link.close()
+          link = undefined
+          const handoff = await this.handoffToClient(run.thread, payload)
+          if (handoff.handedOff) {
+            this.syncedItems.delete(t.id)
+            pushFeed(run, { at: run.startedAt, kind: 'start', text: '交由 Codex 客户端执行', detail: run.branch || run.path })
+            Object.assign(run, {
+              outside: true,
+              turn: handoff.turn?.id,
+              queued: handoff.turn ? undefined : this.now(),
+              now: 'Codex 客户端正在处理'
+            })
+            Object.assign(t, { status: 'running', reason: undefined, doneAt: undefined, run })
+            this.active.set(run.thread, this.now())
+            this.log(`任务 ${code(t)} 已交由 Codex 桌面客户端无锁执行：${run.thread}`)
+            const view = this.view(this.touch(t))
+            void this.peek(t).catch(() => {})
+            return view
+          }
+          link = await this.d.connect(cwd)
+          await link.call('thread/resume', { threadId: run.thread, excludeTurns: true, model: t.model ?? null, ...POLICY[t.access] })
+        }
+        pushFeed(run, { at: run.startedAt, kind: 'start', text: '启动 Codex', detail: run.branch || run.path })
+        await this.begin(t, run, link, payload)
       } catch (e) {
         await link?.close()
         // 什么都还没有做，刚建好的工作树一并收回
@@ -823,7 +970,42 @@ export class Service {
           return record('你补充了要求')
         }
       }
-      if (r.outside) return this.enqueue(t, msg, record)
+      if (r.outside) return this.enqueue(t, msg, record, true)
+      const fullMsg = [...(r.unsent ?? []), msg].join('\n\n')
+      if (await this.canTryWake()) {
+        // 客户端尚未持有该会话时先同步最新任务模型与权限设置，已被客户端打开则直接入队唤醒
+        const cwd = await stat(r.path).then(() => r.path, () => undefined)
+        if (cwd) {
+          let prep: Link | undefined
+          try {
+            prep = await this.d.connect(cwd)
+            await prep.call('thread/resume', { threadId: r.thread, excludeTurns: true, model: t.model ?? null, ...POLICY[t.access] })
+            await this.saveThreadSettings(prep, r.thread, cwd, t, false)
+          } catch (e) {
+            if (!occupied(e)) this.log(`同步回复会话配置跳过（${r.thread}）：${textOf(e)}`)
+          } finally {
+            await prep?.close()
+          }
+        }
+        const handoff = await this.handoffToClient(r.thread, this.input(fullMsg), r.turn)
+        if (handoff.handedOff) {
+          r.unsent = undefined
+          Object.assign(r, {
+            outside: true,
+            endedAt: undefined,
+            ask: undefined,
+            request: undefined,
+            turn: handoff.turn?.id ?? r.turn,
+            queued: handoff.turn ? undefined : this.now(),
+            now: 'Codex 客户端正在处理'
+          })
+          Object.assign(t, { status: 'running', reason: undefined, doneAt: undefined })
+          this.active.set(r.thread, this.now())
+          const view = record(as)
+          void this.peek(t).catch(() => {})
+          return view
+        }
+      }
       const before = r.now
       let link: Link | undefined
       try {
@@ -833,7 +1015,7 @@ export class Service {
         // 先记录再开始，新的内容才会排在后面
         record(as)
         try {
-          await this.begin(t, r, link, this.input([...(r.unsent ?? []), msg].join('\n\n')))
+          await this.begin(t, r, link, this.input(fullMsg))
           r.unsent = undefined
         } catch (e) {
           r.messages!.pop()
@@ -845,18 +1027,21 @@ export class Service {
         await link?.close()
         r.now = before
         this.touch(t)
-        if (occupied(e)) return this.enqueue(t, msg, record)
+        if (occupied(e)) return this.enqueue(t, msg, record, true)
         if (/no rollout found|not found|no such/i.test(textOf(e))) throw new UserError('原来的会话已经不在，请重新执行')
         throw new UserError('发送失败：' + explain({ message: textOf(e) }))
       }
     })
   }
-  /** 会话正在 Codex 里打开：把回复放进它的队列，由那边处理 */
-  private async enqueue(t: Task, msg: string, record: (what: string) => TaskView) {
+  /** 会话正在 Codex 里打开：把回复放进它的队列，并按需静默唤醒客户端处理 */
+  private async enqueue(t: Task, msg: string, record: (what: string) => TaskView, tryWake = false) {
     const r = t.run!
     await this.read('thread/queue/add', { threadId: r.thread, clientUserMessageId: `codex-tasks-${this.now().toString(36)}`, input: this.input(msg) }).catch((e) => {
       throw new UserError('发送失败：' + textOf(e))
     })
+    if (tryWake && r.thread && (await this.canTryWake())) {
+      void this.d.wake!(r.thread).catch((e) => this.log(`唤醒客户端消费补充消息失败（${r.thread}）：${textOf(e)}`))
+    }
     if (t.status !== 'running') {
       Object.assign(r, { outside: true, queued: this.now(), endedAt: undefined, ask: undefined, now: '等 Codex 会话处理你的回复' })
       Object.assign(t, { status: 'running', reason: undefined, doneAt: undefined })
@@ -879,9 +1064,6 @@ export class Service {
   }
   private async latest(thread: string): Promise<Any> {
     return (await this.read('thread/turns/list', { threadId: thread, limit: 1, sortDirection: 'desc', itemsView: 'full' })).data[0]
-  }
-  private async talk(r: Run) {
-    return toMessages((await this.read('thread/read', { threadId: r.thread, includeTurns: true })).thread.turns, r.path)
   }
   /** 定时检查：用户可能直接在 Codex 的会话窗口里继续了任务 */
   async look() {
@@ -925,6 +1107,7 @@ export class Service {
         r.outside = undefined
         return this.pend(t, 'paused', '回复已经放进会话的队列，但 Codex 还没有处理。请打开会话查看。', { kind: 'ask', text: '回复还没有处理' })
       }
+      if (!turn) return
       if (!going) return this.finish(t, turn)
       if (this.now() - (this.active.get(r.thread!) ?? this.now()) > OUTSIDE_WAIT) return this.finish(t, { ...turn, status: 'interrupted' })
       return this.follow(t)
@@ -938,26 +1121,69 @@ export class Service {
     this.touch(t)
     await this.follow(t)
   }
+  /** 读取会话全部轮次并同步客户端托管会话的新增工具动态与对话消息 */
+  private async readTurns(r: Run): Promise<Any[]> {
+    const res = await this.read('thread/read', { threadId: r.thread, includeTurns: true })
+    return Array.isArray(res?.thread?.turns) ? res.thread.turns : []
+  }
+  /** 将客户端托管会话里新出现的工具步骤补充到任务动态和活动计数，按条目编号去重 */
+  private syncOutsideActivities(t: Task, turns: Any[]): boolean {
+    const r = t.run!
+    let seen = this.syncedItems.get(t.id)
+    if (!seen) {
+      seen = new Set<string>()
+      this.syncedItems.set(t.id, seen)
+    }
+    let changed = false
+    for (const turn of turns) {
+      for (const item of turn?.items ?? []) {
+        const itemId = typeof item?.id === 'string' && item.id ? item.id : undefined
+        if (!itemId || seen.has(itemId)) continue
+        seen.add(itemId)
+        if (item.type === 'fileChange') this.note(r, item)
+        const act = describe(item, r.path)
+        if (act && (act.kind !== 'web' || act.target)) {
+          addActivity(r, act, this.now())
+          changed = true
+        }
+      }
+    }
+    return changed
+  }
   /** 同步会话里的新内容 */
   private async follow(t: Task) {
     const r = t.run!
-    const list = await this.talk(r)
-    if (t.run !== r || JSON.stringify(list) === JSON.stringify(r.messages)) return
-    r.messages = list
-    const last = list.at(-1)
-    if (last && last.role !== 'user') r.now = last.role === 'agent' ? headline(last.text) : last.text
+    const turns = await this.readTurns(r)
+    if (t.run !== r) return
+    const list = toMessages(turns, r.path)
+    const activityChanged = this.syncOutsideActivities(t, turns)
+    const msgChanged = JSON.stringify(list) !== JSON.stringify(r.messages)
+    if (!msgChanged && !activityChanged) return
+    if (msgChanged) {
+      r.messages = list
+      const last = list.at(-1)
+      if (last && last.role !== 'user') r.now = last.role === 'agent' ? headline(last.text) : last.text
+    }
     this.queueFiles(t)
     this.touch(t, true)
   }
+  /** 结束客户端托管轮次，补齐最终动态与消息后进入结算状态 */
   private async finish(t: Task, turn: Any) {
     const r = t.run!
-    const list = await this.talk(r).catch(() => r.messages ?? [])
+    const turns = await this.readTurns(r).catch(() => undefined)
+    const list = turns ? toMessages(turns, r.path) : (r.messages ?? [])
     if (t.run !== r || this.lives.has(t.id)) return
+    if (turns) this.syncOutsideActivities(t, turns)
     // 失败说明由 settle 统一添加
     r.messages = turn.status === 'failed' && list.at(-1)?.role === 'error' ? list.slice(0, -1) : list
     this.settle(t, turn, lastWords(turn.items))
   }
 
+  /** 通过系统默认方式直接打开指定 Codex 会话链接，仅允许合法的 codex://threads/ 地址 */
+  async openThreadUrl(url: string) {
+    if (!/^codex:\/\/threads\/[\w-]+$/i.test(String(url ?? '').trim())) throw new UserError('会话链接无效', 'invalid_params')
+    await this.d.launch?.(url.trim())
+  }
   /** 返回会话链接，direct 为真时由系统打开 */
   async open(id: string, direct = false) {
     const t = this.need(id)
@@ -1220,6 +1446,7 @@ export class Service {
     }
     for (const [k, u] of this.undos) if (u.before.id === id) this.undos.delete(k)
     this.archiveRetryAt.delete(id)
+    this.syncedItems.delete(id)
   }
   /** 将被 Codex 桌面端占用的待删会话登记到持久化队列，等待写锁释放后后台自动补删 */
   private enqueuePendingThreadDelete(threadId: string, taskCode: string) {

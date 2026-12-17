@@ -61,6 +61,7 @@ export async function open(version: string): Promise<Api> {
   const hello = await host.ask('ui/initialize', { protocolVersion: '2026-01-26', appInfo: { name: 'codex-tasks', title: '任务看板', version }, appCapabilities: { availableDisplayModes: ['fullscreen'] } }, 15e3)
   host.tell('ui/notifications/initialized')
   context(hello.hostContext ?? {})
+  const desktop = hello.hostInfo?.client_type === 'codex_desktop' || /chatgpt|codex/i.test(String(hello.hostInfo?.name ?? ''))
 
   const call = async (method: string, params: unknown = {}) => {
     const r = await host.ask('tools/call', { name: READS.has(method) ? 'board_read' : 'board_call', arguments: { method, params } })
@@ -87,7 +88,7 @@ export async function open(version: string): Promise<Api> {
     if (!seq || polling || document.visibilityState === 'hidden') return
     polling = true
     try {
-      const r: Changes = await call('events', { since: seq })
+      const r: Changes = await call('events', { since: seq, ...(desktop ? { desktop: true } : {}) })
       seq = r.seq
       if (r.reset) emit('reset', null)
       for (const c of r.list) {
@@ -113,7 +114,18 @@ export async function open(version: string): Promise<Api> {
         if (!done) await call(name, { ...(input as object), direct: true })
         return
       }
-      const r = await call(name, input)
+      const reqInput =
+        name === 'snapshot' && desktop
+          ? { ...(input as object), desktop: true }
+          : name === 'prompt.start'
+            ? { ...(input as object), inApp: true }
+            : input
+      const r = await call(name, reqInput)
+      if (name === 'prompt.start' && r?.opened && r?.url) {
+        // 建单会话已由客户端无锁接管，先请宿主直接跳转，不支持时回退系统打开
+        const done = await host.ask('ui/open-link', { url: r.url }, 4000).then((res) => !res?.isError, () => false)
+        if (!done) await call('prompt.open', { url: r.url }).catch(() => {})
+      }
       if (name === 'snapshot') {
         seq = r.seq
         running = new Set(r.tasks.filter((t: { status: string }) => t.status === 'running').map((t: { id: string }) => t.id))
