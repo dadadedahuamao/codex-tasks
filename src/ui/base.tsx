@@ -92,6 +92,40 @@ export const Check = ({ on, onClick, label, children }: { on: boolean; onClick: 
     {children}
   </button>
 )
+export type TriState = 'none' | 'some' | 'all'
+/** 三态复选框，支持未选、半选、全选与禁用态 */
+export const TriCheck = ({
+  state,
+  disabled,
+  label,
+  title,
+  cls = '',
+  onClick,
+  children
+}: {
+  state: TriState
+  disabled?: boolean
+  label?: string
+  title?: string
+  cls?: string
+  onClick: (e: MouseEvent) => void
+} & Kids) => (
+  <button
+    type="button"
+    class={'tck' + (cls ? ' ' + cls : '')}
+    role="checkbox"
+    aria-checked={state === 'all' ? 'true' : state === 'some' ? 'mixed' : 'false'}
+    aria-label={label}
+    title={title}
+    disabled={disabled}
+    onClick={onClick}
+  >
+    <span class={'tcb' + (state !== 'none' ? ' on' : '') + (state === 'some' ? ' some' : '')}>
+      {state === 'some' ? <Icon n="minus" /> : <Icon n="check" />}
+    </span>
+    {children}
+  </button>
+)
 export const Hit = ({ text, q }: { text: string; q: string }) => {
   const i = q ? text.toLowerCase().indexOf(q.toLowerCase()) : -1
   return i < 0 ? (
@@ -135,7 +169,29 @@ export function useSurface(ref: RefObject<HTMLElement>, onClose: () => void) {
   }, [])
 }
 
-export const Modal = ({ title, sub, tools, cls = '', width = 460, onClose, onPaste, foot, children }: { title: string; sub?: string; tools?: ComponentChildren; cls?: string; width?: number; onClose: () => void; onPaste?: (e: ClipboardEvent) => void; foot?: ComponentChildren } & Kids) => {
+/** 居中对话框，支持按 ESC 关闭且不因点击遮罩或失焦自动关闭 */
+export const Modal = ({
+  title,
+  sub,
+  lead,
+  tools,
+  cls = '',
+  width = 460,
+  onClose,
+  onPaste,
+  foot,
+  children
+}: {
+  title: string
+  sub?: string
+  lead?: ComponentChildren
+  tools?: ComponentChildren
+  cls?: string
+  width?: number
+  onClose: () => void
+  onPaste?: (e: ClipboardEvent) => void
+  foot?: ComponentChildren
+} & Kids) => {
   const ref = useRef<HTMLDivElement>(null)
   useSurface(ref, onClose)
   // 正在操作的按钮被移除后焦点会丢失，收回到弹窗，键盘和粘贴才能继续使用
@@ -144,10 +200,11 @@ export const Modal = ({ title, sub, tools, cls = '', width = 460, onClose, onPas
   })
   return (
     <div class="layer">
-      <div class="scrim" onClick={onClose} />
+      <div class="scrim" />
       <div class="modal-wrap">
         <div class={'modal' + (cls && ' ' + cls)} ref={ref} tabIndex={-1} role="dialog" aria-modal="true" aria-label={title} style={{ maxWidth: width + 'px' }} onPaste={onPaste}>
           <div class="m-h">
+            {lead}
             <h2>
               {title}
               {sub && <small class="trunc">{sub}</small>}
@@ -214,13 +271,15 @@ interface ItemProps extends Kids {
   sub?: ComponentChildren
   /** 名称下面的一行说明 */
   note?: string
+  title?: string
   on?: boolean
   danger?: boolean
   disabled?: boolean
   onClick: () => void
 }
-export const MI = ({ icon, mark, children, sub, note, on, danger, disabled, onClick }: ItemProps) => (
-  <button type="button" class={'mi' + (danger ? ' danger' : '') + (note ? ' two' : '')} role="menuitem" disabled={disabled} onClick={onClick}>
+/** 弹出菜单项组件，支持提示文本与禁用状态 */
+export const MI = ({ icon, mark, children, sub, note, title, on, danger, disabled, onClick }: ItemProps) => (
+  <button type="button" class={'mi' + (danger ? ' danger' : '') + (note ? ' two' : '')} role="menuitem" title={title} disabled={disabled} onClick={onClick}>
     {mark}
     {icon && <Icon n={icon} />}
     {note ? (

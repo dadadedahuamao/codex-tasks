@@ -161,3 +161,16 @@ export interface TaskInput {
   due?: string | null
   run?: boolean
 }
+
+/** 批量删除时被跳过的任务信息 */
+export interface DeleteSkipped { id: string; code: string; title: string; reason: string }
+/** 删除任务时清理关联会话失败的明细 */
+export interface DeleteSessionFailure { sessionId: string; taskCode: string; message: string }
+/** 删除单个或批量任务及关联会话的汇总结果 */
+export interface DeleteResult {
+  deletedIds: string[]
+  skipped: DeleteSkipped[]
+  deletedSessions: number
+  retainedSessions: number
+  sessionFailures: DeleteSessionFailure[]
+}

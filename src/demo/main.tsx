@@ -1,7 +1,7 @@
 // 原型：插件界面加演示数据，逐屏展示并可以直接操作。不进入插件产物
 import { render } from 'preact'
 import { useState } from 'preact/hooks'
-import type { FeedItem, Run, Task, TaskView } from '../shared/types.ts'
+import type { DeleteResult, DeleteSkipped, FeedItem, Run, Task, TaskView } from '../shared/types.ts'
 import { code } from '../shared/util.ts'
 import { App, type Rect, type Stage } from '../ui/app.tsx'
 import { type Api, env } from '../ui/env.ts'
@@ -71,6 +71,41 @@ const undoable = (t: Task, p: Partial<Task>) => {
   return { task: push(t), undo: String(undos.length - 1) }
 }
 let no = 35
+/** 演示环境模拟单个或批量任务删除，校验进行中状态并统计独占与共享会话 */
+const demoDelete = (ids: string[], single: boolean): DeleteResult => {
+  const unique = [...new Set(ids.filter(Boolean))]
+  const skipped: DeleteSkipped[] = []
+  const targets: Task[] = []
+  for (const id of unique) {
+    const t = tasks.find((o) => o.id === id)
+    if (!t) continue
+    if (t.status === 'running') {
+      if (single) throw { code: 'conflict', message: '进行中的任务无法删除，请先停止' }
+      skipped.push({ id: t.id, code: code(t), title: t.title, reason: '进行中的任务无法删除，请先停止' })
+      continue
+    }
+    targets.push(t)
+  }
+  if (!targets.length && skipped.length) throw { code: 'conflict', message: '进行中的任务无法删除，请先停止' }
+  const targetIds = new Set(targets.map((t) => t.id))
+  const remainingThreads = new Set(tasks.filter((t) => !targetIds.has(t.id) && t.run?.thread).map((t) => t.run!.thread!))
+  const exclusiveThreads = new Set<string>()
+  const retainedThreads = new Set<string>()
+  for (const t of targets) {
+    const th = t.run?.thread
+    if (!th) continue
+    if (remainingThreads.has(th)) retainedThreads.add(th)
+    else exclusiveThreads.add(th)
+  }
+  const deletedIds: string[] = []
+  for (const t of targets) {
+    const idx = tasks.indexOf(t)
+    if (idx >= 0) tasks.splice(idx, 1)
+    deletedIds.push(t.id)
+    handlers.get('removed')?.({ id: t.id })
+  }
+  return { deletedIds, skipped, deletedSessions: exclusiveThreads.size, retainedSessions: retainedThreads.size, sessionFailures: [] }
+}
 const calls: Record<string, (v: any) => unknown> = {
   snapshot: () => {
     if (scene === '41') throw { code: 'unavailable' }
@@ -124,7 +159,8 @@ const calls: Record<string, (v: any) => unknown> = {
   'task.reopen': (v) => undoable(need(v.id), { status: 'todo', reason: undefined, doneAt: undefined, run: undefined }),
   'task.archive': (v) => undoable(need(v.id), { archivedAt: env.now() }),
   'task.restore': (v) => ({ task: push(Object.assign(need(v.id), { archivedAt: undefined })) }),
-  'task.delete': (v) => void tasks.splice(tasks.indexOf(need(v.id)), 1),
+  'task.delete': (v) => demoDelete([v.id], true),
+  'task.deleteMany': (v) => demoDelete(Array.isArray(v.ids) ? v.ids : [], false),
   'task.undo': (v) => {
     const t = undos[v.token]!
     tasks[tasks.findIndex((o) => o.id === t.id)] = t

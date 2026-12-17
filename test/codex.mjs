@@ -85,6 +85,13 @@ export class Conn {
       case 'thread/unarchive':
         if (w.threads.get(p.threadId)) w.threads.get(p.threadId).archived = false
         return {}
+      case 'thread/delete': {
+        const id = p.threadId
+        if (!id || !w.threads.has(id)) throw new Error(`thread not found: ${id}`)
+        w.threads.delete(id)
+        w.owner.delete(id)
+        return {}
+      }
       case 'thread/read':
         return { thread: structuredClone(w.threads.get(p.threadId)) }
       case 'thread/turns/list':
@@ -201,6 +208,13 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     for (const [k, v] of own) if (world.owner.has(k)) world.threads.set(k, v)
     writeFileSync(file, JSON.stringify([...world.threads]))
   }
+  /** 将已删除的会话同步从持久化状态文件移除 */
+  const removeSaved = (threadId) => {
+    if (!file || !threadId) return
+    load()
+    world.threads.delete(threadId)
+    writeFileSync(file, JSON.stringify([...world.threads]))
+  }
   world.n = process.pid * 1000
   const send = (o) => process.stdout.write(JSON.stringify(o) + '\n')
   c.subs.push((m) => {
@@ -213,7 +227,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     if (m.id === undefined) return
     if (file) load()
     try {
-      send({ id: m.id, result: await c.call(m.method, m.params) })
+      const result = await c.call(m.method, m.params)
+      if (m.method === 'thread/delete') removeSaved(m.params?.threadId)
+      send({ id: m.id, result })
     } catch (e) {
       send({ id: m.id, error: { code: -32600, message: e.message } })
     }

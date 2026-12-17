@@ -2625,3 +2625,237 @@ html:not(.dark) .ot:not(.dark) :is(.modal.help,.pop:has(.help-menu)) {
  --ink-2:#52525b;--primary:#18181b;--run:#3355d1;--run-soft:#eef2fd;--line:rgba(15,23,42,.075);--line-2:rgba(15,23,42,.13);
 }
 @font-face{font-family:"Geist Tasks";src:url(__GEIST_FONT__) format("woff2");font-weight:100 900;font-display:block}
+
+/* ---------- 批量选择与删除确认 ---------- */
+.ot .batch-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  margin: 0 28px 12px;
+  padding: 7px 12px;
+  border-radius: var(--r-l);
+  background: var(--run-soft);
+  box-shadow: inset 0 0 0 1px var(--run-line);
+}
+.ot .batch-sep {
+  color: var(--line-2);
+  user-select: none;
+}
+.ot .batch-count {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.ot .tck {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+  cursor: pointer;
+  transition: color 0.12s, background 0.12s;
+}
+.ot .tck:hover:not(:disabled) {
+  color: var(--ink);
+}
+.ot .tck:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+.ot .pick-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.ot .pick-wrap .tck {
+  padding: 2px;
+}
+.ot .pick-wrap .tck:disabled {
+  pointer-events: none;
+}
+.ot .tcb {
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  box-shadow: inset 0 0 0 1.5px var(--ink-4);
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: var(--surface);
+  color: #ffffff;
+  transition: background 0.12s, box-shadow 0.12s;
+}
+.ot .tcb svg.i {
+  width: 11px;
+  height: 11px;
+  stroke-width: 2.8;
+  opacity: 0;
+}
+.ot .tcb.on {
+  background: var(--run);
+  box-shadow: none;
+}
+.ot .tcb.on svg.i {
+  opacity: 1;
+}
+.dark .ot .tcb.on {
+  background: #3b82f6;
+  color: #ffffff;
+}
+.ot .col-all {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-2);
+  padding: 2px 5px;
+}
+.ot .col-all:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}
+.ot .gh-tip {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ink-3);
+}
+.ot .card.picking {
+  cursor: pointer;
+  user-select: none;
+}
+.ot .card.picking:hover {
+  box-shadow: 0 0 0 1.5px var(--run-line), var(--sh-1);
+}
+.ot .card.picking.picked {
+  background: color-mix(in srgb, var(--run-soft) 68%, var(--surface));
+  box-shadow: 0 0 0 1.5px var(--run), var(--sh-1);
+}
+.ot .card.picking.locked {
+  cursor: default;
+  opacity: 0.78;
+}
+.ot .card.picking.locked:hover {
+  box-shadow: var(--sh-1);
+}
+.ot .card.picking .card-acts {
+  pointer-events: none;
+  opacity: 0.45;
+}
+.ot .card.picking .askbox {
+  pointer-events: none;
+  opacity: 0.68;
+}
+.ot .tr.picking {
+  cursor: pointer;
+  user-select: none;
+}
+.ot .tr.picking.picked {
+  background: var(--run-soft);
+}
+.ot .tr.picking.picked:hover {
+  background: color-mix(in srgb, var(--run-soft) 86%, var(--hover));
+}
+.ot .tr.picking.locked {
+  cursor: default;
+  opacity: 0.72;
+}
+.ot .tr.picking.locked:hover {
+  background: none;
+}
+.ot .tr.picking .end {
+  pointer-events: none;
+  opacity: 0.45;
+}
+.ot .del-badge {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.ot .del-scope {
+  color: var(--ink-2);
+  line-height: 1.65;
+}
+.ot .del-lead {
+  color: var(--ink);
+  font-weight: 500;
+  margin-bottom: 6px;
+}
+.ot .del-scope ul {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-left: 16px;
+}
+.ot .del-scope li {
+  list-style: disc;
+}
+.ot .del-scope li b {
+  font-weight: 600;
+  color: var(--ink);
+}
+.ot .del-scope li.del-shared {
+  color: var(--ink-3);
+}
+.ot .del-list {
+  margin-top: 12px;
+  max-height: 220px;
+  overflow-y: auto;
+  border-radius: var(--r-m);
+  background: var(--sunken);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.ot .del-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  font-size: 12.5px;
+}
+.ot .del-item + .del-item {
+  border-top: 1px solid var(--line);
+}
+.ot .del-code {
+  color: var(--ink-3);
+  font-size: 12px;
+  flex: none;
+  min-width: 56px;
+}
+.ot .del-title {
+  flex: 1;
+  color: var(--ink);
+  font-weight: 500;
+}
+.ot .del-st {
+  flex: none;
+  font-size: 11.5px;
+  line-height: 18px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--idle-soft);
+  color: var(--ink-2);
+}
+.ot .del-st.running {
+  background: var(--run-soft);
+  color: var(--run);
+}
+.ot .del-st.pending {
+  background: var(--wait-soft);
+  color: var(--wait);
+}
+.ot .del-st.done {
+  background: var(--done-soft);
+  color: var(--done);
+}
+.ot.w-m .batch-bar {
+  margin: 0 20px 10px;
+}
+.ot.w-xs .batch-bar {
+  padding: 8px 10px;
+}

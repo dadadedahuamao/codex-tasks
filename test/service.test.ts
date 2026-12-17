@@ -245,13 +245,24 @@ test('打开会话', async () => {
   assert.equal(links.length, 1)
 })
 
-test('编辑、删除执行中的任务和撤销', async () => {
-  const { s, go, input, posts, world } = await setup()
+test('编辑、进行中任务禁止删除与停止后删除及撤销', async () => {
+  const { s, go, input, posts, world, sent } = await setup()
   const t = await go('慢慢做')
+  const threadId = t.run!.thread!
   const { task } = await s.save(input({ id: t.id, title: '新名称', workspaceId: 'other' }))
   assert.deepEqual([task.title, task.workspaceId], ['新名称', world.root], '执行过的任务不换目录')
-  await s.delete(t.id)
+  await assert.rejects(s.delete(t.id), /进行中的任务无法删除，请先停止/)
+  assert.ok(world.threads.has(threadId))
+  await s.stop(t.id)
+  const delRes = await s.delete(t.id)
   assert.equal(world.owner.size, 0)
+  assert.deepEqual(delRes.deletedIds, [t.id])
+  assert.equal(delRes.deletedSessions, 1)
+  assert.equal(delRes.retainedSessions, 0)
+  assert.equal(delRes.sessionFailures.length, 0)
+  assert.equal(sent('thread/delete').length, 1)
+  assert.equal(sent('thread/delete')[0].threadId, threadId)
+  assert.ok(!world.threads.has(threadId))
   assert.deepEqual(posts.at(-1), ['removed', { id: t.id }])
   const a = (await s.save(input())).task
   const { undo } = s.accept(a.id)
@@ -320,4 +331,123 @@ test('同步归档会话默认开启，兼容旧配置，且联动 Codex 会话�
   await wait(30)
   assert.equal(sent('thread/archive').length, 2)
   assert.equal(sent('thread/unarchive').length, 2)
+  assert.equal(sent('thread/delete').length, 0)
+  assert.ok(world.threads.has(threadId))
+})
+
+test('批量删除同步清理独占会话且不影响归档或未删除任务', async () => {
+  const { s, go, input, sent, world, store } = await setup()
+  const t1 = await go('x')
+  await until(() => t1.status === 'pending')
+  const t2 = await go('x')
+  await until(() => t2.status === 'pending')
+  const t3 = (await s.save(input({ title: '未开始任务' }))).task
+  const th1 = t1.run!.thread!
+  const th2 = t2.run!.thread!
+
+  const res = await s.deleteMany([t1.id, t2.id, t3.id, t1.id])
+  assert.deepEqual(res.deletedIds, [t1.id, t2.id, t3.id])
+  assert.equal(res.skipped.length, 0)
+  assert.equal(res.deletedSessions, 2)
+  assert.equal(res.retainedSessions, 0)
+  assert.equal(res.sessionFailures.length, 0)
+  assert.deepEqual(sent('thread/delete').map((x: any) => x.threadId).sort(), [th1, th2].sort())
+  assert.ok(!world.threads.has(th1))
+  assert.ok(!world.threads.has(th2))
+  assert.equal(store.tasks.size, 0)
+})
+
+test('共享会话仍被活跃或已归档任务引用时保留会话，共同删除时只删一次', async () => {
+  const { s, go, sent, world, store } = await setup()
+  const a = await go('x')
+  await until(() => a.status === 'pending')
+  const sharedThread = a.run!.thread!
+
+  // 构造另一个活跃任务与一个已归档任务共享同一会话
+  const b = await go('x')
+  await until(() => b.status === 'pending')
+  const oldBThread = b.run!.thread!
+  b.run!.thread = sharedThread
+  store.put(b)
+
+  const c = await go('x')
+  await until(() => c.status === 'pending')
+  const oldCThread = c.run!.thread!
+  c.run!.thread = sharedThread
+  s.accept(c.id)
+  s.archive(c.id)
+  await wait(20)
+
+  // 删除 a 时，b（活跃）和 c（已归档）仍引用 sharedThread，应保留不删
+  const r1 = await s.delete(a.id)
+  assert.deepEqual(r1.deletedIds, [a.id])
+  assert.equal(r1.deletedSessions, 0)
+  assert.equal(r1.retainedSessions, 1)
+  assert.equal(sent('thread/delete').length, 0)
+  assert.ok(world.threads.has(sharedThread))
+
+  // 再把 b 和 c 一起批量删除时，不再有任何剩余任务引用 sharedThread，应且仅应删除一次
+  const r2 = await s.deleteMany([b.id, c.id])
+  assert.deepEqual(r2.deletedIds, [b.id, c.id])
+  assert.equal(r2.deletedSessions, 1)
+  assert.equal(r2.retainedSessions, 0)
+  assert.equal(sent('thread/delete').length, 1)
+  assert.equal(sent('thread/delete')[0].threadId, sharedThread)
+  assert.ok(!world.threads.has(sharedThread))
+  assert.ok(world.threads.has(oldBThread))
+  assert.ok(world.threads.has(oldCThread))
+})
+
+test('批量删除跳过进行中任务并删除其余任务，全部进行中时拒绝', async () => {
+  const { s, go, input, sent, world, store } = await setup()
+  const running = await go('慢慢做')
+  await until(() => /step/.test(running.run!.now))
+  const done = await go('x')
+  await until(() => done.status === 'pending')
+  s.accept(done.id)
+  const todo = (await s.save(input({ title: '待启动' }))).task
+
+  // 全部都是进行中任务时直接抛错
+  await assert.rejects(s.deleteMany([running.id]), /进行中的任务无法删除，请先停止/)
+  assert.ok(store.tasks.has(running.id))
+
+  // 混合删除时跳过进行中任务，删除其余任务并清理其独占会话
+  const res = await s.deleteMany([running.id, done.id, todo.id])
+  assert.deepEqual(res.deletedIds, [done.id, todo.id])
+  assert.equal(res.skipped.length, 1)
+  assert.equal(res.skipped[0]!.id, running.id)
+  assert.match(res.skipped[0]!.reason, /进行中的任务无法删除/)
+  assert.equal(res.deletedSessions, 1)
+  assert.equal(sent('thread/delete').length, 1)
+  assert.equal(sent('thread/delete')[0].threadId, done.run!.thread)
+  assert.ok(store.tasks.has(running.id))
+  assert.ok(world.threads.has(running.run!.thread!))
+
+  await s.stop(running.id)
+})
+
+test('会话删除失败时不阻断任务删除并返回错误明细，会话不存在时幂等成功', async () => {
+  const { s, go, world, store } = await setup()
+  const t1 = await go('x')
+  await until(() => t1.status === 'pending')
+  const t2 = await go('x')
+  await until(() => t2.status === 'pending')
+
+  world.fail = { 'thread/delete': 'app-server rejected delete' }
+  const r1 = await s.deleteMany([t1.id, t2.id])
+  assert.deepEqual(r1.deletedIds, [t1.id, t2.id])
+  assert.equal(r1.deletedSessions, 0)
+  assert.equal(r1.sessionFailures.length, 2)
+  assert.match(r1.sessionFailures[0]!.message, /app-server rejected delete/)
+  assert.equal(store.tasks.size, 0)
+
+  // 会话在磁盘上已提前不存在时，幂等视为已清理
+  world.fail = undefined
+  const t3 = await go('x')
+  await until(() => t3.status === 'pending')
+  world.threads.delete(t3.run!.thread!)
+  const r2 = await s.delete(t3.id)
+  assert.deepEqual(r2.deletedIds, [t3.id])
+  assert.equal(r2.deletedSessions, 1)
+  assert.equal(r2.sessionFailures.length, 0)
 })
