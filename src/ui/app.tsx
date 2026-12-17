@@ -435,6 +435,7 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
         openModal(null)
         const parts: string[] = [res.deletedIds.length === 1 && targetIds.length === 1 ? '已删除任务' : `已删除 ${res.deletedIds.length} 个任务`]
         if (res.deletedSessions > 0) parts.push(`清理 ${res.deletedSessions} 个关联会话`)
+        if ((res.queuedSessions ?? 0) > 0) parts.push(`${res.queuedSessions} 个关联会话正被 Codex 打开，释放后将自动清理`)
         if (res.retainedSessions > 0) parts.push(`保留 ${res.retainedSessions} 个共享会话`)
         if (res.skipped.length > 0) parts.push(`跳过 ${res.skipped.length} 个进行中任务`)
         if (res.sessionFailures.length > 0) {

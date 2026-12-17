@@ -62,6 +62,10 @@ const READER_FOR = 12e4
 const QUEUE_WAIT = 6e4
 /** 别处进行的一轮多久没有动静就不再当作进行中 */
 const OUTSIDE_WAIT = 30 * 6e4
+/** 待补删会话在队列中的最长保留时间（7 天） */
+const PENDING_DELETE_TTL = 7 * DAY
+/** 非写锁占用类错误允许连续重试的最大次数 */
+const PENDING_DELETE_MAX_ERRORS = 5
 /** 三种权限对应的沙盒和审批方式 */
 const POLICY: Record<Access, { sandbox: string; approvalPolicy: string; approvalsReviewer: string }> = {
   ask: { sandbox: 'workspace-write', approvalPolicy: 'on-request', approvalsReviewer: 'user' },
@@ -102,6 +106,7 @@ export class Service {
   private seen = new Map<string, number>()
   private active = new Map<string, number>()
   private looking = false
+  private flushingDeletes = false
 
   constructor(d: Deps) {
     this.d = d
@@ -124,12 +129,13 @@ export class Service {
     return this.lives.size + this.busy.size
   }
 
-  /** resume 表示接管意外退出的后台，接着执行被打断的任务 */
+  /** 初始化存储、归档巡检、异常任务恢复以及待补删会话重试 */
   async init(resume = false) {
     await this.store.load()
     this.sweep()
     for (const t of this.store.tasks.values())
       if (!t.archivedAt && t.run && !t.run.outside && (t.status === 'running' || t.run.request)) void this.recover(t, resume)
+    if (this.store.pendingDeleteThreads.length) void this.flushPendingThreadDeletes()
   }
   async dispose() {
     clearTimeout(this.resting)
@@ -1083,6 +1089,76 @@ export class Service {
     }
     for (const [k, u] of this.undos) if (u.before.id === id) this.undos.delete(k)
   }
+  /** 将被 Codex 桌面端占用的待删会话登记到持久化队列，等待写锁释放后后台自动补删 */
+  private enqueuePendingThreadDelete(threadId: string, taskCode: string) {
+    const existing = this.store.pendingDeleteThreads.find((x) => x.threadId === threadId)
+    if (existing) {
+      if (taskCode && !existing.taskCode) existing.taskCode = taskCode
+      return
+    }
+    this.store.pendingDeleteThreads.push({ threadId, taskCode, queuedAt: this.now(), attempts: 0 })
+    this.store.saveMeta()
+  }
+  /** 从待补删会话队列中移除指定会话并持久化元数据 */
+  private dropPendingThreadDelete(threadId: string) {
+    const before = this.store.pendingDeleteThreads.length
+    if (!before) return
+    this.store.pendingDeleteThreads = this.store.pendingDeleteThreads.filter((x) => x.threadId !== threadId)
+    if (this.store.pendingDeleteThreads.length !== before) this.store.saveMeta()
+  }
+  /** 后台重试因写锁被占用而延迟删除的 Codex 会话，释放后自动完成清理 */
+  async flushPendingThreadDeletes(): Promise<number> {
+    if (this.flushingDeletes || this.store.readOnly || !this.store.pendingDeleteThreads.length) return 0
+    this.flushingDeletes = true
+    let cleaned = 0
+    try {
+      const activeThreads = new Set<string>()
+      for (const t of this.store.tasks.values()) {
+        if (t.run?.thread) activeThreads.add(t.run.thread)
+      }
+      const next: typeof this.store.pendingDeleteThreads = []
+      let changed = false
+      const now = this.now()
+      for (const item of [...this.store.pendingDeleteThreads]) {
+        if (activeThreads.has(item.threadId)) {
+          this.log(`取消延迟补删 Codex 会话 ${item.threadId}（已有任务重新引用该会话）`)
+          changed = true
+          continue
+        }
+        if (now - item.queuedAt > PENDING_DELETE_TTL) {
+          this.log(`放弃延迟补删 Codex 会话 ${item.threadId}（原任务 ${item.taskCode || '未知'}，等待释放已超过 7 天）`)
+          changed = true
+          continue
+        }
+        try {
+          await this.deleteThread(item.threadId)
+          cleaned++
+          changed = true
+          this.log(`后台自动补删 Codex 会话成功：${item.threadId}（原任务 ${item.taskCode || '未知'}）`)
+        } catch (e) {
+          if (occupied(e)) {
+            next.push(item)
+            continue
+          }
+          const attempts = item.attempts + 1
+          changed = true
+          if (attempts >= PENDING_DELETE_MAX_ERRORS) {
+            this.log(`放弃延迟补删 Codex 会话 ${item.threadId}（连续失败 ${attempts} 次）：${textOf(e)}`)
+          } else {
+            this.log(`后台补删 Codex 会话失败（第 ${attempts} 次，稍后重试）：${item.threadId} - ${textOf(e)}`)
+            next.push({ ...item, attempts })
+          }
+        }
+      }
+      if (changed) {
+        this.store.pendingDeleteThreads = next
+        this.store.saveMeta()
+      }
+    } finally {
+      this.flushingDeletes = false
+    }
+    return cleaned
+  }
   /** 执行任务删除及关联独占会话清理的核心逻辑，绝不删除项目代码、工作目录或工作树 */
   private async removeTasks(ids: string[], initialSkipped: DeleteSkipped[], single: boolean): Promise<DeleteResult> {
     const deletedIds: string[] = []
@@ -1138,6 +1214,7 @@ export class Service {
     }
 
     let deletedSessions = 0
+    let queuedSessions = 0
     const sessionFailures: DeleteSessionFailure[] = []
     for (const [sessionId, taskCode] of exclusiveThreads) {
       try {
@@ -1146,8 +1223,14 @@ export class Service {
         this.log(`已清理任务 ${taskCode} 关联会话：${sessionId}`)
       } catch (e) {
         const message = textOf(e)
-        this.log(`清理任务 ${taskCode} 关联会话失败（${sessionId}）：${message}`)
-        sessionFailures.push({ sessionId, taskCode, message })
+        if (occupied(e)) {
+          this.enqueuePendingThreadDelete(sessionId, taskCode)
+          queuedSessions++
+          this.log(`任务 ${taskCode} 关联会话正被 Codex 打开，已加入后台自动补删队列（${sessionId}）：${message}`)
+        } else {
+          this.log(`清理任务 ${taskCode} 关联会话失败（${sessionId}）：${message}`)
+          sessionFailures.push({ sessionId, taskCode, message })
+        }
       }
     }
 
@@ -1156,10 +1239,11 @@ export class Service {
       skipped,
       deletedSessions,
       retainedSessions: retainedThreads.size,
+      ...(queuedSessions > 0 ? { queuedSessions } : {}),
       sessionFailures
     }
     this.log(
-      `任务删除汇总：已删任务 ${result.deletedIds.length} 个，跳过 ${result.skipped.length} 个，已删会话 ${result.deletedSessions} 个，保留共享会话 ${result.retainedSessions} 个，会话清理失败 ${result.sessionFailures.length} 个`
+      `任务删除汇总：已删任务 ${result.deletedIds.length} 个，跳过 ${result.skipped.length} 个，已删会话 ${result.deletedSessions} 个，延迟补删会话 ${queuedSessions} 个，保留共享会话 ${result.retainedSessions} 个，会话清理失败 ${result.sessionFailures.length} 个`
     )
     return result
   }

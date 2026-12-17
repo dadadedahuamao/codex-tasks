@@ -29,6 +29,13 @@ export interface KV {
   delete(key: string): Promise<unknown>
   keys(): Promise<string[]>
 }
+/** 等待写锁释放后后台自动补删的 Codex 会话记录 */
+export interface PendingThreadDelete {
+  threadId: string
+  taskCode: string
+  queuedAt: number
+  attempts: number
+}
 const VERSION = 1
 const CHUNK = 150 * 1024
 /** 动态等高频变化的最长落盘间隔 */
@@ -38,6 +45,7 @@ const size = (v: unknown) => Buffer.byteLength(JSON.stringify(v))
 export class Store {
   tasks = new Map<string, Task>()
   settings: Settings = { autoArchiveDays: 7, archiveChatWithTask: true }
+  pendingDeleteThreads: PendingThreadDelete[] = []
   readOnly = false
   /** 最近一次写入失败的原因 */
   lastError = ''
@@ -55,7 +63,12 @@ export class Store {
   }
 
   async load() {
-    const meta = ((await this.kv.get('meta')) ?? {}) as { version?: number; nextNo?: number; settings?: Settings }
+    const meta = ((await this.kv.get('meta')) ?? {}) as {
+      version?: number
+      nextNo?: number
+      settings?: Settings
+      pendingDeleteThreads?: PendingThreadDelete[]
+    }
     if ((meta.version ?? VERSION) > VERSION) this.readOnly = true
     if (meta.settings) {
       const taskDefaults = normalizeTaskDefaults(meta.settings.taskDefaults)
@@ -64,6 +77,18 @@ export class Store {
         archiveChatWithTask: typeof meta.settings.archiveChatWithTask === 'boolean' ? meta.settings.archiveChatWithTask : true,
         ...(taskDefaults ? { taskDefaults } : {})
       }
+    }
+    if (Array.isArray(meta.pendingDeleteThreads)) {
+      this.pendingDeleteThreads = meta.pendingDeleteThreads
+        .filter((x): x is PendingThreadDelete => !!x && typeof x.threadId === 'string' && x.threadId.length > 0)
+        .map((x) => ({
+          threadId: x.threadId,
+          taskCode: typeof x.taskCode === 'string' ? x.taskCode : '',
+          queuedAt: typeof x.queuedAt === 'number' ? x.queuedAt : Date.now(),
+          attempts: typeof x.attempts === 'number' ? x.attempts : 0
+        }))
+    } else {
+      this.pendingDeleteThreads = []
     }
     const keys = await this.kv.keys()
     const stale: (() => Promise<void>)[] = []
@@ -93,8 +118,16 @@ export class Store {
     this.saveMeta()
     return n
   }
+  /** 持久化看板元数据、设置与待补删会话队列 */
   saveMeta() {
-    this.enqueue(() => this.kv.set('meta', { version: VERSION, nextNo: this.nextNo, settings: this.settings }))
+    this.enqueue(() =>
+      this.kv.set('meta', {
+        version: VERSION,
+        nextNo: this.nextNo,
+        settings: this.settings,
+        ...(this.pendingDeleteThreads.length ? { pendingDeleteThreads: this.pendingDeleteThreads } : {})
+      })
+    )
   }
 
   /** lazy 用于动态等高频变化，合并后写入 */

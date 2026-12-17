@@ -452,6 +452,37 @@ test('会话删除失败时不阻断任务删除并返回错误明细，会话�
   assert.equal(r2.sessionFailures.length, 0)
 })
 
+test('会话被 Codex 占用报 active writer 时自动加入持久化队列并在释放后补删', async () => {
+  const a = await setup()
+  const t1 = await a.go('x')
+  await until(() => t1.status === 'pending')
+  const th1 = t1.run!.thread!
+
+  // 模拟 Codex 桌面端正打开该会话，持有 active writer 写锁
+  a.world.fail = { 'thread/delete': `thread ${th1} already has an active writer` }
+  const r1 = await a.s.delete(t1.id)
+  assert.deepEqual(r1.deletedIds, [t1.id])
+  assert.equal(r1.deletedSessions, 0)
+  assert.equal(r1.queuedSessions, 1)
+  assert.equal(r1.sessionFailures.length, 0)
+  assert.equal(a.store.pendingDeleteThreads.length, 1)
+  assert.equal(a.store.pendingDeleteThreads[0]!.threadId, th1)
+  await a.store.flush()
+
+  // 写锁尚未释放时重试应保持在队列中
+  const c0 = await a.s.flushPendingThreadDeletes()
+  assert.equal(c0, 0)
+  assert.equal(a.store.pendingDeleteThreads.length, 1)
+  await a.s.dispose()
+
+  // 模拟后台重启后从 meta 恢复待补删队列，并在锁释放后自动补删
+  a.world.fail = undefined
+  const b = await setup({ kv: memory(a.kv.data), world: a.world, dir: a.dir })
+  await until(() => b.store.pendingDeleteThreads.length === 0)
+  assert.equal(b.store.pendingDeleteThreads.length, 0)
+  assert.ok(b.sent('thread/delete').some((x: any) => x.threadId === th1))
+})
+
 test('新建任务默认设置持久化并在会话建单 tool.create 中生效且允许显式覆盖', async () => {
   const { s, store, kv, world } = await setup()
   const { Feed, makeApi } = await import('../src/service/api.ts')

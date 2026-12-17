@@ -185,6 +185,8 @@ export interface DeleteResult {
   skipped: DeleteSkipped[]
   deletedSessions: number
   retainedSessions: number
+  /** 因被 Codex 桌面端占用而加入后台自动补删队列的会话数 */
+  queuedSessions?: number
   sessionFailures: DeleteSessionFailure[]
 }
 
