@@ -717,7 +717,7 @@ var textOf = (e) => String(e?.message ?? e);
 var norm = (p) => process.platform === "win32" ? path4.resolve(p).toLowerCase() : path4.resolve(p);
 var within = (p, root) => norm(p) === norm(root) || norm(p).startsWith(norm(root) + path4.sep);
 var occupied = (e) => /active writer|already (?:has|being)|locked|in use|another process/i.test(textOf(e));
-var Service = class {
+var Service = class _Service {
   projects = [];
   workspaces = [];
   codex = { ready: true, models: [] };
@@ -944,6 +944,60 @@ var Service = class {
   checks(list2) {
     return (list2 ?? []).map((a) => ({ text: String(a?.text ?? "").trim().slice(0, 300), done: !!a?.done, images: this.pics(a?.images, 4) })).filter((a) => a.text || a.images).slice(0, 30).map((a) => ({ ...a, text: a.text || "与图片一致" }));
   }
+  /** 从会话编号或 codex://threads/ 链接中提取纯 Codex 会话编号 */
+  static normalizeThreadId(raw) {
+    const text = raw.trim();
+    if (!text) return "";
+    return text.replace(/^codex:\/\/threads\//i, "").trim();
+  }
+  /** 只读查询指定 Codex 会话详情，不发送消息也不打断原会话执行 */
+  async inspectThread(rawThreadId) {
+    const threadId = _Service.normalizeThreadId(rawThreadId);
+    if (!threadId) throw new UserError("请提供有效的 Codex 会话编号", "invalid_params");
+    const res = await this.read("thread/read", { threadId, includeTurns: true }).catch((e) => {
+      throw new UserError("未找到指定的 Codex 会话：" + textOf(e), "invalid_params");
+    });
+    const thread = res?.thread;
+    if (!thread?.id) throw new UserError("未找到指定的 Codex 会话，请确认会话编号是否正确", "invalid_params");
+    return { threadId: String(thread.id), thread };
+  }
+  /** 将新建任务直接绑定到已有 Codex 会话，仅同步状态与消息而不发送新指令 */
+  async attachExistingThread(t, w, threadId, thread) {
+    const now = this.now();
+    const turns = Array.isArray(thread.turns) ? thread.turns : [];
+    const lastTurn = turns.at(-1);
+    const going = !!lastTurn && !lastTurn.completedAt && (lastTurn.status === "inProgress" || lastTurn.status === "interrupted");
+    const messages = toMessages(turns, w.path);
+    const lastMsg = messages.at(-1);
+    const run2 = {
+      branch: w.branch,
+      path: w.path,
+      thread: threadId,
+      turn: lastTurn?.id,
+      outside: going ? true : void 0,
+      startedAt: now,
+      reported: true,
+      now: going ? lastMsg && lastMsg.role !== "user" ? lastMsg.role === "agent" ? headline(lastMsg.text) : lastMsg.text : "Codex 会话正在处理" : "已关联已有会话",
+      calls: [],
+      feed: [],
+      files: [],
+      messages
+    };
+    run2.base = await this.git.head(w.path);
+    pushFeed(run2, { at: now, kind: "start", text: "关联已有 Codex 会话", detail: run2.branch || run2.path });
+    Object.assign(t, { status: "running", reason: void 0, doneAt: void 0, run: run2 });
+    if (typeof thread.updatedAt === "number") this.seen.set(threadId, thread.updatedAt);
+    this.active.set(threadId, now);
+    if (going) {
+      this.touch(t);
+    } else {
+      this.finish(t, lastTurn);
+    }
+    void this.collect(t);
+    this.log(`已将任务 ${code(t)} 绑定到已有 Codex 会话：${threadId}（状态：${t.status}${t.reason ? `/${t.reason}` : ""}）`);
+    return this.view(t);
+  }
+  /** 创建或更新任务；创建时传入 threadId 可直接绑定已有 Codex 会话而不启动新会话 */
   async save(v) {
     this.writable();
     const title = String(v.title ?? "").trim().slice(0, 120);
@@ -969,10 +1023,22 @@ var Service = class {
     const place = w ? { projectId: w.projectId, projectName: this.projects.find((p) => p.id === w.projectId)?.name ?? w.name, workspaceId: w.id, branch: w.branch, path: w.path } : {};
     const extra = { ...common, ...place, worktree: !!v.worktree };
     if (old) return { task: this.view(this.touch(Object.assign(old, extra))) };
+    const rawThreadId = typeof v.threadId === "string" ? v.threadId.trim() : "";
+    let attached;
+    if (rawThreadId) {
+      attached = await this.inspectThread(rawThreadId);
+      const conflict = [...this.store.tasks.values()].find(
+        (x) => !x.archivedAt && (x.status === "running" || x.status === "pending") && x.run?.thread === attached.threadId
+      );
+      if (conflict) throw new UserError(`该会话已关联到任务 ${code(conflict)}`, "conflict");
+    }
     const now = this.now();
     const no = this.store.takeNo();
     const t = { id: `t${no}-${now.toString(36)}`, no, status: "todo", createdAt: now, updatedAt: now, ...extra };
     this.store.tasks.set(t.id, t);
+    if (attached) {
+      return { task: await this.attachExistingThread(t, w, attached.threadId, attached.thread) };
+    }
     this.touch(t);
     if (!v.run) return { task: this.view(t) };
     try {
@@ -1778,9 +1844,9 @@ function makeApi(s2, feed2, saveUi = () => {
     "image.thumb": (p) => s2.images.thumb(p.id),
     "image.read": (p) => s2.images.read(p.id, Number(p.i) || 0),
     "file.locate": (p) => s2.locate(p.id, p.path),
-    "update.status": () => updater2?.status() ?? { phase: "idle", currentVersion: true ? "1.1.1" : "1.1.0", available: false },
-    "update.check": (p) => updater2?.check({ force: !!p.force, silent: !!p.silent }) ?? { phase: "idle", currentVersion: true ? "1.1.1" : "1.1.0", available: false },
-    "update.install": (p) => updater2?.install({ forceStandalone: !!p.forceStandalone }) ?? { phase: "idle", currentVersion: true ? "1.1.1" : "1.1.0", available: false },
+    "update.status": () => updater2?.status() ?? { phase: "idle", currentVersion: true ? "1.2.0" : "1.1.0", available: false },
+    "update.check": (p) => updater2?.check({ force: !!p.force, silent: !!p.silent }) ?? { phase: "idle", currentVersion: true ? "1.2.0" : "1.1.0", available: false },
+    "update.install": (p) => updater2?.install({ forceStandalone: !!p.forceStandalone }) ?? { phase: "idle", currentVersion: true ? "1.2.0" : "1.1.0", available: false },
     "tool.create": (p) => create(s2, p),
     "tool.list": (p) => list(s2, p)
   };
@@ -1825,8 +1891,11 @@ function accessFor(defaults, requested) {
 }
 async function create(s2, p) {
   await s2.refresh();
+  const rawThreadId = typeof p.threadId === "string" && p.threadId.trim() ? p.threadId.trim() : "";
   const rawWant = String(p.project ?? "").trim();
-  const want = rawWant === "当前会话项目" || rawWant.toLowerCase() === "current" ? "" : rawWant;
+  const wantInput = rawWant === "当前会话项目" || rawWant.toLowerCase() === "current" ? "" : rawWant;
+  const inspected = rawThreadId ? await s2.inspectThread(rawThreadId) : void 0;
+  const want = wantInput || (typeof inspected?.thread?.cwd === "string" ? inspected.thread.cwd : "");
   const flat = (x) => x.replace(/[\\/]+/g, "/").replace(/\/$/, "").toLowerCase();
   const snap = await s2.snapshot();
   const last = snap.prefer;
@@ -1835,7 +1904,7 @@ async function create(s2, p) {
   const named = want && !byPath ? findProjects(s2.projects, want) : [];
   const exact = named.filter((x) => x.name.toLowerCase() === want.toLowerCase());
   const pick = exact.length === 1 ? exact[0] : named.length === 1 ? named[0] : void 0;
-  const w = byPath ?? (pick && s2.workspaces.find((x) => x.projectId === pick.id)) ?? (want ? void 0 : s2.workspaces.find((x) => x.id === last.workspaceId) ?? s2.workspaces[0]);
+  const w = byPath ?? (pick && s2.workspaces.find((x) => x.projectId === pick.id)) ?? (wantInput ? void 0 : s2.workspaces.find((x) => x.id === last.workspaceId) ?? s2.workspaces[0]);
   if (!w) throw new UserError(`请指定项目。可选：${(named.length ? named : s2.projects).slice(0, 30).map((x) => x.name).join("、") || "还没有项目，请先在 Codex 里添加"}`, "invalid_params");
   const rawPriority = typeof p.priority === "string" ? p.priority : void 0;
   const priority = rawPriority && PRIORITIES2.has(rawPriority) ? rawPriority : defaults?.priority ?? "normal";
@@ -1856,13 +1925,14 @@ async function create(s2, p) {
     worktree: !!p.worktree,
     start: p.start,
     due: p.due,
-    run: !!p.run
+    run: rawThreadId ? false : !!p.run,
+    ...rawThreadId ? { threadId: inspected?.threadId ?? rawThreadId } : {}
   });
   const created = s2.store.tasks.get(r.task.id);
   console.info(
-    `codex-tasks tool.create 已建单：${code(created)} ${created.title}（${created.projectName}，model=${created.model ?? "default"}，effort=${created.effort ?? "default"}，access=${created.access}，priority=${created.priority}，run=${!!p.run}）`
+    `codex-tasks tool.create 已建单：${code(created)} ${created.title}（${created.projectName}，model=${created.model ?? "default"}，effort=${created.effort ?? "default"}，access=${created.access}，priority=${created.priority}，run=${!rawThreadId && !!p.run}${rawThreadId ? `，threadId=${created.run?.thread ?? rawThreadId}` : ""}）`
   );
-  return { ...line(created), error: r.error };
+  return { ...line(created), ...rawThreadId ? { threadId: created.run?.thread ?? rawThreadId } : {}, error: r.error };
 }
 function list(s2, p) {
   const all = [...s2.store.tasks.values()].filter((t) => !t.archivedAt && (!p.status || t.status === p.status)).sort((a, b) => b.updatedAt - a.updatedAt);
@@ -1993,7 +2063,7 @@ var connect = async (cwd) => {
     })
   };
   try {
-    await link.call("initialize", { clientInfo: { name: "codex-tasks", title: "Codex Tasks", version: "1.1.1" }, capabilities: { experimentalApi: true } }, 3e4);
+    await link.call("initialize", { clientInfo: { name: "codex-tasks", title: "Codex Tasks", version: "1.2.0" }, capabilities: { experimentalApi: true } }, 3e4);
     send({ method: "initialized" });
   } catch (e) {
     void link.close();
@@ -3049,7 +3119,7 @@ var feed = new Feed();
 var store = new Store(kv, log);
 var s = new Service({ store, connect, dir, log, launch, post: (event, payload) => feed.push(event, payload) });
 var updater = new Updater({
-  currentVersion: "1.1.1",
+  currentVersion: "1.2.0",
   repo: "dadadedahuamao/codex-tasks",
   dataDir: dir,
   kv,
@@ -3087,7 +3157,7 @@ var server = createServer((socket) => {
       if (given.length !== token.length || !timingSafeEqual(given, token)) return void socket.destroy();
       known = true;
       sockets.add(socket);
-      return send({ hello: { version: "1.1.1", busy: s.running > 0 } });
+      return send({ hello: { version: "1.2.0", busy: s.running > 0 } });
     }
     if (m.method === "quit") {
       if (s.running) return send({ id: m.id, error: { message: "正在执行任务", code: "conflict" } });
@@ -3121,7 +3191,7 @@ if (process.platform !== "win32") {
   await rm4(address, { force: true });
 }
 server.listen(address, () => {
-  log(`启动 ${"1.1.1"}，进程 ${process.pid}`);
+  log(`启动 ${"1.2.0"}，进程 ${process.pid}`);
   if (stay) console.log("看板的后台已启动。关闭 Codex 后任务会继续执行，按 Ctrl + C 停止。");
   ready = (async () => {
     s.ui = await kv.get("ui").catch(() => null);

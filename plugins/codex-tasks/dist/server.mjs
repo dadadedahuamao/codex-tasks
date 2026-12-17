@@ -176,8 +176,8 @@ var daemonScript = (dist2) => path2.join(dist2, "daemon.mjs");
 var dist = path3.dirname(fileURLToPath(import.meta.url));
 var home = homeOf(dist);
 if (home) process.env.CODEX_HOME ||= home;
-var wire = new Wire(dataDir(), daemonScript(dist), "1.1.1");
-var BOARD = `ui://codex-tasks/board-${"1.1.1"}`;
+var wire = new Wire(dataDir(), daemonScript(dist), "1.2.0");
+var BOARD = `ui://codex-tasks/board-${"1.2.0"}`;
 var VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 var svgIcon = async (file, theme) => ({
   src: "data:image/svg+xml;base64," + (await readFile2(path3.join(dist, "..", "assets", file))).toString("base64"),
@@ -217,7 +217,8 @@ var tools = async () => [
         start: { type: "string", description: "开始日期，格式 2026-01-31" },
         due: { type: "string", description: "截止日期，格式 2026-01-31" },
         worktree: { type: "boolean", description: "是否在独立的 Git 工作树里执行" },
-        run: { type: "boolean", description: "创建后立即交给 Codex 执行" }
+        run: { type: "boolean", description: "创建后立即交给 Codex 执行" },
+        threadId: { type: "string", description: "已有 Codex 会话编号（支持纯 ID 或 codex://threads/*）；传入后直接绑定追踪该会话，不发送新消息、不打断原会话执行" }
       }
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
@@ -258,7 +259,7 @@ var handlers = {
   initialize: async (p) => ({
     protocolVersion: VERSIONS.includes(p?.protocolVersion) ? p.protocolVersion : VERSIONS[0],
     capabilities: { tools: {}, resources: {} },
-    serverInfo: { name: "codex-tasks", title: "任务看板", version: "1.1.1", icons: await icon() }
+    serverInfo: { name: "codex-tasks", title: "任务看板", version: "1.2.0", icons: await icon() }
   }),
   ping: () => ({}),
   "tools/list": async () => ({ tools: await tools() }),
