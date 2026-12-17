@@ -4,7 +4,7 @@
   <p><strong>面向 OpenAI Codex 桌面端的跨项目任务看板插件</strong></p>
   <p>Codex 原生双皮肤 MCP App、三视图与拖拽流转、模型与推理强度、3 档权限审批、粘贴图片与验收标准、Git Worktree 隔离、单实例自动接管后台与常驻模式</p>
   <p>
-    <a href="https://github.com/dadadedahuamao/codex-tasks"><img src="https://img.shields.io/badge/Version-v1.2.0-2563eb" height="20" alt="Version v1.2.0" /></a>
+    <a href="https://github.com/dadadedahuamao/codex-tasks"><img src="https://img.shields.io/badge/Version-v1.3.0-2563eb" height="20" alt="Version v1.3.0" /></a>
     <img src="https://img.shields.io/badge/Codex-Desktop%20MCP%20App-0f172a" height="20" alt="Codex Desktop MCP App" />
     <img src="https://img.shields.io/badge/Node.js-%3E%3D20-339933" height="20" alt="Node.js >= 20" />
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-475569" height="20" alt="Platform" />
@@ -256,6 +256,10 @@ npm run check
 ---
 
 ## 更新日志
+
+### v1.3.0
+- 「提示词建单」支持在所选项目直接创建会话，按需求、截图和默认状态建单。新会话通过 Codex 接收原生图片附件，发送后自动打开对应会话，授权和提问可在看板答复。
+- 编辑与预览共用「创建会话执行」入口，提交期间防止重复点击，发送失败保留草稿。
 
 ### v1.2.0
 - 新增按已有 Codex 会话（`threadId`）无打扰绑定建单与自动定位工作区能力
