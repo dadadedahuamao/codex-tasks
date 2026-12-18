@@ -158,23 +158,26 @@
 
 ## 安装、升级与卸载
 
-> **环境要求**：需要 **OpenAI Codex 桌面端**、**Node.js 20+**（`node` 须可在终端直接运行）与 **Git**。插件引用的是克隆得到的本地目录，安装后请保留该目录；仓库已包含预构建产物，安装无需先执行 `npm install`。
+> **环境要求**：需要 **OpenAI Codex 桌面端** 与 **Node.js 20+**（`node` 须可在终端直接运行）。默认采用**官方 Release 发行包独立安装**，无需克隆源码仓库或执行 `npm install`，安装后可直接在插件内一键自动更新；如需 Git 独立工作树与增量文件统计，需本机可用 `git`。
 
 ### 方式一：发给 Agent 自动安装（推荐）
 
 将下面这段提示发给 Codex 或其他可执行本地命令的 Agent：
 
-> 请帮我安装 Codex Tasks 插件：https://github.com/dadadedahuamao/codex-tasks 。先阅读 README，克隆仓库到一个长期保留的本地目录（不要放在临时目录），然后在仓库目录执行 `npm run setup`。安装完成后核对输出结果，并提醒我重启 Codex（或在「插件 -> 管理」中重新开关启用）。
+> 请帮我以独立发行包方式安装 Codex Tasks 插件：https://github.com/dadadedahuamao/codex-tasks 。先阅读 README，从 `https://github.com/dadadedahuamao/codex-tasks/releases/latest/download/update.json` 获取最新版本、ZIP 下载地址与 SHA-256，下载官方 `codex-tasks-v<版本>.zip` 并校验 SHA-256，解压到长期保留的独立托管目录 `~/.codex/codex-tasks/updates/current`（若设置了 `CODEX_HOME` 则使用 `$CODEX_HOME/codex-tasks/updates/current`），然后使用桌面端自带的 `codex` 程序执行 `codex plugin marketplace add "<托管目录>"`（若同名市场已存在先移除再添加）与 `codex plugin add codex-tasks@codex-tasks`。安装完成后核对启用状态与版本号，并提醒我重启 Codex（或在「插件 -> 管理」中重新开关启用）。
 
-### 方式二：命令行手动安装
+### 方式二：下载发行包手动安装（独立安装）
+
+1. 前往 [GitHub Releases](https://github.com/dadadedahuamao/codex-tasks/releases/latest) 下载最新的 `codex-tasks-v<版本>.zip`（可对照同页 `SHA256SUMS` 校验完整性）。
+2. 将压缩包解压到长期保留的独立托管目录 `~/.codex/codex-tasks/updates/current`（不要放在临时目录，Codex 本地市场会持续引用该目录；若设置了 `CODEX_HOME` 则解压到 `$CODEX_HOME/codex-tasks/updates/current`）。
+3. 使用本机 Codex 命令行执行注册与安装（Windows 桌面端自带程序位于 `%LOCALAPPDATA%\OpenAI\Codex\bin\<版本>\codex.exe`，macOS 位于 `/Applications/Codex.app/Contents/Resources/codex`）：
 
 ```powershell
-git clone https://github.com/dadadedahuamao/codex-tasks.git
-cd codex-tasks
-npm run setup
+codex plugin marketplace add "$HOME\.codex\codex-tasks\updates\current"
+codex plugin add codex-tasks@codex-tasks
 ```
 
-`scripts/setup.mjs` 会自动定位本机 Codex 桌面端自带的 `codex` 可执行文件（即使终端未配置 `codex` 到 `PATH` 也可直接运行），并将当前目录注册为本地插件市场并安装 `codex-tasks@codex-tasks`。
+*(若本机已注册过同名 `codex-tasks` 市场且提示已存在，先执行 `codex plugin marketplace remove codex-tasks` 后再重新添加。)*
 
 ### 打开入口与固定侧栏
 
@@ -184,12 +187,29 @@ npm run setup
 
 ### 升级与卸载
 
-- **升级**：在仓库目录执行 `git pull` 拉取最新代码，然后再次运行 `npm run setup`。
+- **插件内一键更新（推荐）**：独立安装后，插件会定期自动检测新版，也可在顶栏「任务看板 ⌄ -> 关于任务看板」点击「检查更新 / 立即更新」，自动下载校验官方发行包并热替换托管目录与 Codex 插件缓存，完整保留 `~/.codex/codex-tasks` 中的任务数据与图片。
+- **手动覆盖更新**：从 [GitHub Releases](https://github.com/dadadedahuamao/codex-tasks/releases/latest) 下载新版 ZIP 覆盖解压到 `~/.codex/codex-tasks/updates/current` 后，重新执行上方两条 `codex plugin` 命令。
 - **卸载**：
   ```powershell
-  npm run setup -- --remove
+  codex plugin remove codex-tasks@codex-tasks
+  codex plugin marketplace remove codex-tasks
   ```
   卸载与升级**均不会删除** `~/.codex/codex-tasks` 中的任务数据与图片。
+
+<details>
+<summary><strong>从源码安装（开发者可选）</strong></summary>
+
+如需基于本地源码调试，可克隆仓库到长期保留的本地目录后运行 `npm run setup`（仓库已包含预构建产物，无需先执行 `npm install`）：
+
+```powershell
+git clone https://github.com/dadadedahuamao/codex-tasks.git
+cd codex-tasks
+npm run setup
+```
+
+卸载可执行 `npm run setup -- --remove`。后续如需切换为独立发行包，可直接在插件「关于任务看板」点击更新或按上方独立安装方式切换。
+
+</details>
 
 ---
 
@@ -248,7 +268,7 @@ npm run check
 | `npm test` | 运行离线单元测试（通过 `test/codex.mjs` 模拟 Codex，不联网） |
 | `npm run check` | 一键完成类型检查、构建与全部单元测试 |
 
-> 插件直接从仓库安装，`plugins/codex-tasks/dist/` 产物需要随仓库一并提交。
+> `plugins/codex-tasks/dist/` 产物随仓库提交，供构建官方发行包及源码模式开发安装使用。
 
 - 架构与设计取舍：[docs/设计说明.md](docs/设计说明.md)
 - 交互原型：[docs/prototype/Codex-Tasks.html](docs/prototype/Codex-Tasks.html)
