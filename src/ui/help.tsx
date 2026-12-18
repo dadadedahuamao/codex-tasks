@@ -1,7 +1,7 @@
 // 看板下拉菜单、新版关于页（含自动更新交互）与问题反馈弹窗
 import { useEffect, useRef, useState } from 'preact/hooks'
 import type { UpdateState } from '../shared/types.ts'
-import { formatBytes } from '../shared/update.ts'
+import { formatBytes, isPageVersionOutdated, normalizeVersion } from '../shared/update.ts'
 import type { Actions, ModalState, PopState } from './app.tsx'
 import { Icon, Modal, Pop } from './base.tsx'
 import { categories, issueDraft, newIssue, repository } from './feedback.ts'
@@ -128,6 +128,9 @@ export function Help({ openLink, x, modal, pop, say, update, onCheckUpdate, onIn
 
   const hasUpdate = update.available && !!update.latest && update.phase !== 'done'
   const displayVersion = update.phase === 'done' && update.installedVersion ? update.installedVersion : APP_VERSION
+  const serviceVersion = normalizeVersion(update.currentVersion || '')
+  const pageOutdated = update.phase !== 'done' && isPageVersionOutdated(APP_VERSION, serviceVersion)
+  const showStalePageDetail = pageOutdated && (update.phase === 'idle' || update.phase === 'latest')
 
   if (pop?.type === 'more') {
     return (
@@ -137,7 +140,7 @@ export function Help({ openLink, x, modal, pop, say, update, onCheckUpdate, onIn
             <i><img src={APP_LOGO} alt="" /></i>
             <span>
               关于任务看板
-              <small>{hasUpdate ? `可更新至 v${update.latest!.version}` : '查看版本与插件信息'}</small>
+              <small>{hasUpdate ? `可更新至 v${update.latest!.version}` : pageOutdated ? `后台已更新至 v${serviceVersion}` : '查看版本与插件信息'}</small>
             </span>
             {hasUpdate && <b class="help-badge">有新版本</b>}
             <Icon n="chevron-right" />
@@ -184,7 +187,7 @@ export function Help({ openLink, x, modal, pop, say, update, onCheckUpdate, onIn
 
   const releaseUrl = update.latest?.releaseUrl || RELEASES_URL
   const busyCount = Math.max(runningCount, update.runningCount ?? 0)
-  const showIntro = update.phase === 'idle' || update.phase === 'checking' || update.phase === 'latest'
+  const showIntro = !showStalePageDetail && (update.phase === 'idle' || update.phase === 'checking' || update.phase === 'latest')
   const nextVer = update.latest?.version ?? displayVersion
   const sizeText = update.latest?.size ? formatBytes(update.latest.size) : ''
 
@@ -269,6 +272,16 @@ export function Help({ openLink, x, modal, pop, say, update, onCheckUpdate, onIn
         </div>
       )
     }
+    if (showStalePageDetail) {
+      return (
+        <div class="help-detail" aria-live="polite">
+          <strong>后台已更新至 v{serviceVersion}</strong>
+          <p>
+            当前页面仍停留在 v{APP_VERSION} 缓存。请关闭后重新打开任务看板；如仍未生效，重启 Codex 桌面端或在「插件 → 管理」中重新开关「任务看板」。
+          </p>
+        </div>
+      )
+    }
     return null
   }
 
@@ -293,7 +306,7 @@ export function Help({ openLink, x, modal, pop, say, update, onCheckUpdate, onIn
                 <h2>任务看板</h2>
                 <span class="help-version">
                   v{displayVersion}
-                  {update.phase === 'latest' ? ' · 已是最新版本' : ''}
+                  {pageOutdated ? ` · 后台已更新至 v${serviceVersion}` : update.phase === 'latest' ? ' · 已是最新版本' : ''}
                 </span>
               </div>
               {renderAction()}
