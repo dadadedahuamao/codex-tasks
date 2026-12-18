@@ -40,7 +40,6 @@ export const effortName = (id: string) => EFFORT[id] ?? id
 export const modelOf = (id?: string) => db.codex.models.find((m) => m.id === id)
 /** Codex 设置里的默认模型当前账号能不能用 */
 export const defaultWorks = () => !db.codex.model || !db.codex.models.length || !!modelOf(db.codex.model)
-const PRIORITY_LABEL: Record<Priority, string> = { urgent: '紧急', high: '高', normal: '普通', low: '低' }
 /** 生成 Codex 看板初始的新建任务默认配置 */
 export const initialTaskDefaults = (): { model?: string; effort?: string; access: Access; priority: Priority } => ({
   model: undefined,
@@ -61,15 +60,6 @@ export const defaultModel = (): { model?: string; effort?: string } => {
 export const defaultAccess = (): Access => db.settings.taskDefaults?.access ?? 'full'
 /** 解析当前生效的默认优先级 */
 export const defaultPriority = (): Priority => db.settings.taskDefaults?.priority ?? 'normal'
-/** 生成顶栏默认设置按钮悬停展示的当前配置摘要 */
-export const defaultsSummary = (): string => {
-  const { model, effort } = defaultModel()
-  const modelText = model ? (modelOf(model)?.name ?? model) : '默认模型'
-  const effortText = effort ? effortName(effort) : '跟随模型默认'
-  const accessText = ACCESS[defaultAccess()].name
-  const priorityText = PRIORITY_LABEL[defaultPriority()]
-  return [modelText, effortText, accessText, priorityText].join(' · ')
-}
 export const modelLabel = (t: { model?: string; effort?: string }) => {
   const id = t.model ?? db.codex.model
   const name = id ? (modelOf(id)?.name ?? id) : '默认模型'

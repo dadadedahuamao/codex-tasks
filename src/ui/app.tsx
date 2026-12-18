@@ -10,7 +10,7 @@ import { addDays, code, dayKey, monday, range, recentProjects } from '../shared/
 declare const APP_VERSION: string
 import { type Anchor, Icon, MI, Pop, rectOf, surfaceOpen, TriCheck, type TriState } from './base.tsx'
 import { Answer, Archive } from './drawer.tsx'
-import { type Api, db, defaultsSummary, env } from './env.ts'
+import { type Api, db, env } from './env.ts'
 import { bindImages, upload } from './images.tsx'
 import { Confirm, CONFIRM, type ConfirmType, DefaultsModal, DeleteConfirm, type Draft, Policy, Reject, RunModal, TaskForm } from './forms.tsx'
 import { FilterPop, PrioPop, ProjectPop, TaskMenu } from './menus.tsx'
@@ -936,7 +936,6 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
           <div class="sep" />
           <MI
             icon="sliders-horizontal"
-            note={defaultsSummary()}
             disabled={phase !== 'ready' || readOnly}
             onClick={() => {
               x.closePop()
