@@ -4,7 +4,7 @@
   <p><strong>面向 OpenAI Codex 桌面端的跨项目任务看板插件</strong></p>
   <p>Codex 原生双皮肤 MCP App、三视图与拖拽流转、模型与推理强度、3 档权限审批、粘贴图片与验收标准、Git Worktree 隔离、单实例自动接管后台与常驻模式</p>
   <p>
-    <a href="https://github.com/dadadedahuamao/codex-tasks"><img src="https://img.shields.io/badge/Version-v1.6.0-2563eb" height="20" alt="Version v1.6.0" /></a>
+    <a href="https://github.com/dadadedahuamao/codex-tasks"><img src="https://img.shields.io/badge/Version-v1.6.1-2563eb" height="20" alt="Version v1.6.1" /></a>
     <img src="https://img.shields.io/badge/Codex-Desktop%20MCP%20App-0f172a" height="20" alt="Codex Desktop MCP App" />
     <img src="https://img.shields.io/badge/Node.js-%3E%3D20-339933" height="20" alt="Node.js >= 20" />
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-475569" height="20" alt="Platform" />
@@ -257,6 +257,9 @@ npm run check
 ---
 
 ## 更新日志
+
+### v1.6.1
+- 同步三端统一版本号至 v1.6.1（配合 Orca Tasks 补齐插件封面并上架 Orca 官方社区插件目录）
 
 ### v1.6.0
 - 新增桌面端同进程无锁执行机制：Codex 客户端在线时自动预建落盘并静默唤醒客户端接管运行，进行中任务与提示词建单均可直接进入原会话零锁实时查看，客户端离线时自动回退本地连接

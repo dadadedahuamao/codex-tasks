@@ -1,6 +1,6 @@
 {
   "name": "codex-tasks",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "在 Codex 里管理各个项目的任务：创建、执行、答复和验收。",
   "author": { "name": "dadadedahuamao", "url": "https://github.com/dadadedahuamao" },
   "repository": "https://github.com/dadadedahuamao/codex-tasks",
