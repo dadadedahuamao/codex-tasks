@@ -295,13 +295,34 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 22px 28px 0;
+  padding: 18px 24px 14px;
+}
+.ot .top .board-heading {
+  flex: none;
 }
 .ot .top h1 {
-  min-height: 30px;
-  font-size: 22px;
-  line-height: 30px;
+  min-height: 28px;
+  font-size: 19px;
+  line-height: 28px;
   font-weight: 600;
+}
+.ot .top .acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.ot .btn.icon-only {
+  width: 32px;
+  padding: 0;
+  justify-content: center;
+}
+.ot .fproj-search {
+  margin-bottom: 6px;
+}
+.ot .fproj-list {
+  max-height: 180px;
+  overflow-y: auto;
 }
 .ot .top h1 button {
   border-radius: 6px;
@@ -311,8 +332,8 @@
 .ot .top h1 button:hover {
   text-decoration: underline;
 }
-.ot .top .primary {
-  margin-left: 6px;
+.ot .top .acts .btn-split {
+  margin-left: 2px;
 }
 .ot .sum {
   min-height: 20px;
@@ -329,6 +350,7 @@
   display: inline-flex;
   padding: 3px;
   gap: 2px;
+  margin-left: 10px;
   border-radius: 10px;
   background: var(--idle-soft);
   flex: none;
@@ -356,6 +378,50 @@
   position: relative;
   width: 228px;
   flex: none;
+}
+.ot .search.collapsible {
+  width: 32px;
+  min-width: 32px;
+  height: 32px;
+  border-radius: var(--r-m);
+  cursor: pointer;
+  transition: width 0.2s ease, background 0.15s;
+}
+.ot .search.collapsible:hover {
+  background: var(--hover);
+}
+.ot .search.collapsible > svg.i {
+  left: 9px;
+  top: 9px;
+}
+.ot .search.collapsible input {
+  width: 0;
+  padding: 0;
+  opacity: 0;
+  pointer-events: none;
+  background: transparent;
+}
+.ot .search.collapsible.open {
+  width: 200px;
+  cursor: text;
+}
+.ot .search.collapsible.open:hover {
+  background: transparent;
+}
+.ot .search.collapsible.open > svg.i {
+  left: 10px;
+  top: 8px;
+}
+.ot .search.collapsible.open input {
+  width: 100%;
+  padding: 0 30px 0 33px;
+  opacity: 1;
+  pointer-events: auto;
+  background: var(--idle-soft);
+}
+.ot .search.collapsible.open input:focus {
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line-2), 0 0 0 4px var(--hover);
 }
 .ot .search > svg.i {
   position: absolute;
