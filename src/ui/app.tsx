@@ -810,7 +810,7 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
               aria-label="更多操作"
               aria-haspopup="menu"
               aria-expanded={pop?.type === 'actions'}
-              title="更多操作（批量选择、归档、新建默认设置）"
+              title="更多操作（批量选择、归档）"
               onClick={(e) => setPop(pop?.type === 'actions' ? null : { type: 'actions', anchor: rectOf(e) })}
             >
               <Icon n="ellipsis" s />
@@ -906,17 +906,6 @@ export function App({ api, stage }: { api: Api; stage?: (s: Stage) => void }) {
             }}
           >
             任务归档
-          </MI>
-          <div class="sep" />
-          <MI
-            icon="sliders-horizontal"
-            disabled={phase !== 'ready' || readOnly}
-            onClick={() => {
-              x.closePop()
-              openModal({ type: 'defaults' })
-            }}
-          >
-            新建默认设置
           </MI>
         </Pop>
       )}
